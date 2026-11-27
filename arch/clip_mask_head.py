@@ -14,7 +14,7 @@ class ClipMaskHead(nn.Module):
         self.seg_projection = nn.Linear(llm_dim, clip_dim + 1)
         nn.init.normal_(self.seg_projection.weight, std=1e-3)
         nn.init.zeros_(self.seg_projection.bias)
-        self.reference_weight = nn.Parameter(torch.tensor(1.0))
+        self.reference_weight = nn.Parameter(torch.tensor(5.0))
 
     def forward(
         self,
@@ -29,7 +29,7 @@ class ClipMaskHead(nn.Module):
         # The VLM adjusts the anomaly-vs-normal text direction and the image-wide bias.
         conditioning = self.seg_projection(self.seg_norm(seg_hidden.to(self.seg_norm.weight))).float()
         text_direction = adapted_text[:, 1].float() - adapted_text[:, 0].float()
-        direction = text_direction + conditioning[:, :-1]
+        direction = F.normalize(text_direction + conditioning[:, :-1], dim=-1)
 
         # Combining normalized patch vectors by scale is equivalent to averaging their scores.
         patches = (clip_patches * self.scale_weights[None, None, :, None]).sum(dim=2)
