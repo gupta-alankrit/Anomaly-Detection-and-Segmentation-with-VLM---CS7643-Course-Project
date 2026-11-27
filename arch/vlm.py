@@ -127,16 +127,25 @@ class SmolVLMBackbone(nn.Module):
         active = torch.ones(batch_size, dtype=torch.bool, device=device)
         has_seg = torch.zeros_like(active)
         seg_hidden_states = inputs_embeds.new_zeros((batch_size, hidden_size))
+        cache = None
 
-        for _ in range(max_new_tokens):
+        for step in range(max_new_tokens):
+            if step == 0:
+                step_embeds = cur_embeds
+                step_position_ids = (cur_mask.long().cumsum(dim=1) - 1).clamp_min(0)
+            else:
+                step_position_ids = (cur_mask.long().sum(dim=1, keepdim=True) - 1).clamp_min(0)
+
             out = core.model.text_model(
-                inputs_embeds=cur_embeds,
+                inputs_embeds=step_embeds,
                 attention_mask=cur_mask,
-                position_ids=(cur_mask.long().cumsum(dim=1) - 1).clamp_min(0),
-                use_cache=False,
+                position_ids=step_position_ids,
+                cache=cache,
+                use_cache=True,
                 return_dict=True,
             )
-            last_hidden = out.last_hidden_state[rows, last_positions]
+            cache = out.cache
+            last_hidden = out.last_hidden_state[rows, last_positions] if step == 0 else out.last_hidden_state[:, -1]
             next_token = core.lm_head(last_hidden).argmax(dim=-1)
             next_token = next_token.masked_fill(~active, eos_token_id)
             generated_ids.append(next_token)
@@ -150,8 +159,7 @@ class SmolVLMBackbone(nn.Module):
             if not active.any():
                 break
 
-            cur_embeds = torch.cat([cur_embeds, self.embed_tokens(next_token[:, None])], dim=1)
-            last_positions = torch.full_like(last_positions, cur_embeds.shape[1] - 1)
+            step_embeds = self.embed_tokens(next_token[:, None])
 
         if not generated_ids:
             return [""] * batch_size, None, has_seg
