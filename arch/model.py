@@ -1,13 +1,14 @@
 from collections.abc import Sequence
 import torch
 from torch import nn
-import open_clip
 from PIL import Image, ImageOps
-from arch.clip_mask_head import ClipMaskHead
+import torchvision.transforms as T
+
+from arch.dino_mask_head import DinoMaskHead
 from arch.vlm import SmolVLMBackbone, VisualResidualProjector
 from arch.composite_features import CompositeFeatures
-from arch.text_adapter import ClipPromptEncoder, QueryConditionedTextAdapter
-import torchvision.transforms as T
+from arch.text_adapter import DinoPromptEncoder, QueryConditionedTextAdapter
+
 
 def pad_to_square(img: Image.Image, fill: int = 0) -> Image.Image:
     w, h = img.size
@@ -16,58 +17,87 @@ def pad_to_square(img: Image.Image, fill: int = 0) -> Image.Image:
     padding = (0, 0, size - w, size - h)
     return ImageOps.expand(img, border=padding, fill=fill)
 
+
 class ad_model(nn.Module):
     def __init__(
-            self,
-            device: str = "cpu",
-            composite_scales: tuple[int, ...] = (224, 112, 64),
-            composite_weights: tuple[float, ...] | None = None,
-            ):
+        self,
+        device: str = "cpu",
+        composite_scales: tuple[int, ...] = (336, 168, 84),
+        composite_weights: tuple[float, ...] | None = None,
+    ):
         super().__init__()
         self.device = device
         self.composite_scales = composite_scales
         self.composite_weights = composite_weights if composite_weights is not None else (1.0,) * len(composite_scales)
 
-        # initialize clip encoder
-        CLIP_MODEL_ID = "hf-hub:laion/CLIP-ViT-B-16-laion2B-s34B-b88K"
-        self.clip_model, _, self.preprocess = open_clip.create_model_and_transforms(CLIP_MODEL_ID)
-        self.clip_model.to(device=device, dtype=torch.bfloat16).eval()
-        self.tokenizer = open_clip.get_tokenizer(CLIP_MODEL_ID)
+        # Initialize frozen DINOv2 / dino.txt encoder in bfloat16
+        self.dino_model = torch.hub.load(
+            "facebookresearch/dinov2",
+            "dinov2_vitl14_reg4_dinotxt_tet1280d20h24l",
+        )
+        self.dino_model.to(device=device, dtype=torch.bfloat16).eval()
+        self.dino_model.requires_grad_(False)
 
-        norm = next(t for t in self.preprocess.transforms if isinstance(t, T.Normalize))
+        from dinov2.hub.dinotxt import get_tokenizer
+
+        self.tokenizer = get_tokenizer()
+
+        self.image_size = 336
+        self.patch_size = self.dino_model.visual_model.backbone.model.patch_size
+        self.grid_size = (self.image_size // self.patch_size, self.image_size // self.patch_size)
 
         self.preprocess = T.Compose([
-            T.Resize((224, 224), interpolation=T.InterpolationMode.BICUBIC, antialias=True),
+            T.Resize((self.image_size, self.image_size), interpolation=T.InterpolationMode.BICUBIC),
             T.ToTensor(),
-            norm,
+            T.Normalize(mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)),
         ])
 
-        visual = self.clip_model.visual
-        self.vis_dim = visual.ln_post.bias.shape[0]
-        clip_dim = visual.proj.shape[-1]
+        self.vis_dim = self.dino_model.visual_model.backbone.embed_dim
+        self.text_dim = self.dino_model.model_config.embed_dim // 2  # patch-aligned half (1024)
 
-        # initialize other modules
+        # Initialize VLM backbone and trainable adapters/heads
         self.vlm_backbone = SmolVLMBackbone()
-
         self.vlm_hidden_size = self.vlm_backbone.hidden_size
 
-        self.composite_features = CompositeFeatures(model=self.clip_model, preprocess=self.preprocess, scales=composite_scales, weights=self.composite_weights, device=device)
-
-        self.clip_prompt_encoder = ClipPromptEncoder(clip_model=self.clip_model, tokenizer=self.tokenizer, device=device)
-
-        self.visual_residual_projector = VisualResidualProjector(vis_dim=self.vis_dim, llm_dim=self.vlm_hidden_size, device=device)
-        
-        self.query_conditioned_text_adapter = QueryConditionedTextAdapter(
-            vis_dim=self.vis_dim, text_dim=clip_dim, llm_dim=self.vlm_hidden_size, device=device
+        self.composite_features = CompositeFeatures(
+            model=self.dino_model,
+            preprocess=self.preprocess,
+            image_size=self.image_size,
+            scales=composite_scales,
+            weights=self.composite_weights,
+            device=device,
         )
-        self.mask_head = ClipMaskHead(self.vlm_hidden_size, clip_dim, self.composite_weights).to(device)
+
+        self.prompt_encoder = DinoPromptEncoder(
+            dino_model=self.dino_model,
+            tokenizer=self.tokenizer,
+            device=device,
+        )
+
+        self.visual_residual_projector = VisualResidualProjector(
+            vis_dim=self.vis_dim,
+            llm_dim=self.vlm_hidden_size,
+            device=device,
+        )
+
+        self.query_conditioned_text_adapter = QueryConditionedTextAdapter(
+            vis_dim=self.vis_dim,
+            text_dim=self.text_dim,
+            llm_dim=self.vlm_hidden_size,
+            device=device,
+        )
+        self.mask_head = DinoMaskHead(
+            self.vlm_hidden_size,
+            self.text_dim,
+            self.composite_weights,
+        ).to(device)
 
     def _build_prefix(
-            self,
-            query_img: Sequence[Image.Image],
-            reference_imgs: Sequence[Sequence[Image.Image]],
-            category: Sequence[str],
-            ):
+        self,
+        query_img: Sequence[Image.Image],
+        reference_imgs: Sequence[Sequence[Image.Image]],
+        category: Sequence[str],
+    ):
         """Shared between training and inference: builds [vis_llm | adapted_text_llm]."""
         padded_query = [pad_to_square(img) for img in query_img]
         padded_refs = [[pad_to_square(img) for img in ref] for ref in reference_imgs]
@@ -75,7 +105,7 @@ class ad_model(nn.Module):
         features = self.composite_features(padded_query, padded_refs)
         query_tokens = features.query_tokens.float()
         residual = features.residual.float()
-        prompt_encodings = self.clip_prompt_encoder(category)
+        prompt_encodings = self.prompt_encoder(category)
         adapted_text, adapted_text_llm = self.query_conditioned_text_adapter(
             query_tokens, residual, prompt_encodings
         )
@@ -85,11 +115,11 @@ class ad_model(nn.Module):
         return prefix_embeds, adapted_text, features
 
     def _extract_seg_hidden(
-            self,
-            last_hidden_state: torch.Tensor,
-            target_ids: torch.Tensor,
-            prefix_len: int,
-            ) -> torch.Tensor:
+        self,
+        last_hidden_state: torch.Tensor,
+        target_ids: torch.Tensor,
+        prefix_len: int,
+    ) -> torch.Tensor:
         """
         Extracts h_seg [B, llm_dim] at the position predicting <SEG>,
         matching generate_from_embeds in vlm.py.
@@ -104,12 +134,12 @@ class ad_model(nn.Module):
         return last_hidden_state[rows, prediction_positions]
 
     def _teacher_forced_vlm(
-            self,
-            prefix_embeds: torch.Tensor,
-            input_ids: torch.Tensor,
-            text_attention_mask: torch.Tensor,
-            labels: torch.Tensor | None,
-            ) -> tuple[dict, torch.Tensor]:
+        self,
+        prefix_embeds: torch.Tensor,
+        input_ids: torch.Tensor,
+        text_attention_mask: torch.Tensor,
+        labels: torch.Tensor | None,
+    ) -> tuple[dict, torch.Tensor]:
         B, prefix_len, _ = prefix_embeds.shape
         device = prefix_embeds.device
 
@@ -136,20 +166,24 @@ class ad_model(nn.Module):
         return vlm_out, h_seg
 
     def forward(
-            self,
-            query_img: Sequence[Image.Image],
-            reference_imgs: Sequence[Sequence[Image.Image]],
-            category: Sequence[str],
-            input_ids: torch.Tensor,
-            text_attention_mask: torch.Tensor,
-            labels: torch.Tensor | None = None,
-            mask_target_size: tuple[int, int] = (256, 256),
-            ):
+        self,
+        query_img: Sequence[Image.Image],
+        reference_imgs: Sequence[Sequence[Image.Image]],
+        category: Sequence[str],
+        input_ids: torch.Tensor,
+        text_attention_mask: torch.Tensor,
+        labels: torch.Tensor | None = None,
+        mask_target_size: tuple[int, int] = (256, 256),
+    ):
         prefix_embeds, adapted_text, features = self._build_prefix(query_img, reference_imgs, category)
         vlm_out, h_seg = self._teacher_forced_vlm(prefix_embeds, input_ids, text_attention_mask, labels)
         pred_masks = self.mask_head(
-            features.clip_patches, adapted_text, features.reference_distance, h_seg,
-            grid_size=self.clip_model.visual.grid_size, target_size=mask_target_size,
+            features.dino_patches,
+            adapted_text,
+            features.reference_distance,
+            h_seg,
+            grid_size=self.grid_size,
+            target_size=mask_target_size,
         )
 
         return {
@@ -190,8 +224,12 @@ class ad_model(nn.Module):
         if seg_hidden_states is None:
             return texts, None, None
         mask_logits = self.mask_head(
-            features.clip_patches, adapted_text, features.reference_distance, seg_hidden_states,
-            grid_size=self.clip_model.visual.grid_size, target_size=mask_target_size,
+            features.dino_patches,
+            adapted_text,
+            features.reference_distance,
+            seg_hidden_states,
+            grid_size=self.grid_size,
+            target_size=mask_target_size,
         )
         mask_logits = mask_logits.masked_fill(~has_seg.to(mask_logits.device)[:, None, None, None], -100.0)
         return texts, seg_hidden_states, mask_logits

@@ -9,7 +9,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from arch.clip_mask_head import ClipMaskHead
+from arch.dino_mask_head import DinoMaskHead
 from arch.model import ad_model, pad_to_square
 from evaluate import load_checkpoint, save_vis
 from train import MASK_BCE_WEIGHT, MASK_DICE_WEIGHT, build_training_tokens, mask_loss_components
@@ -46,7 +46,7 @@ def report_mask(name: str, logits: torch.Tensor, target: torch.Tensor) -> np.nda
 
 
 def fit_mask_head(
-    initial_head: ClipMaskHead,
+    initial_head: DinoMaskHead,
     mask_inputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     grid_size: tuple[int, int],
     target: torch.Tensor,
@@ -103,12 +103,12 @@ def main():
 
     tokenizer = model.vlm_backbone.tokenizer
     ids, attention, labels = build_training_tokens(tokenizer, [args.prompt], [response], device)
-    grid_size = model.clip_model.visual.grid_size
+    grid_size = model.grid_size
     print(f"Mask patch grid: {grid_size[0]} × {grid_size[1]}", flush=True)
     with torch.no_grad(), torch.autocast(device_type=device, dtype=torch.bfloat16):
         prefix, adapted_text, features = model._build_prefix([query], [references], [args.category])
         _, seg_hidden = model._teacher_forced_vlm(prefix, ids, attention, labels)
-        mask_inputs = features.clip_patches, adapted_text, features.reference_distance, seg_hidden
+        mask_inputs = features.dino_patches, adapted_text, features.reference_distance, seg_hidden
         before = model.mask_head(*mask_inputs, grid_size=grid_size, target_size=target.shape[-2:])
 
     args.output_dir.mkdir(parents=True, exist_ok=True)

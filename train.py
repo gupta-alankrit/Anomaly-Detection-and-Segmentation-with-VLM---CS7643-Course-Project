@@ -140,10 +140,10 @@ class AnomalyVLMTrainer:
 
     def compute_loss(self, output: dict, gt_masks: torch.Tensor, is_anomalous: torch.Tensor) -> tuple[torch.Tensor, dict]:
         ce_loss = output["vlm_out"]["loss"]
-        bce, dice_loss = mask_loss_components(output["pred_masks"], gt_masks)
+        bce, dice_loss = mask_loss_components(output["pred_masks"], gt_masks, pos_weight=torch.tensor([5.0], device=self.device))
 
-        # Project pooled query patches [B, 768] -> [B, 512] CLIP text space
-        pooled_proj = output["query_features"].mean(dim=1).float() @ self.model.clip_model.visual.proj.float()
+        # Pooled query patch tokens [B, 1024] are already in patch-aligned dino.txt space
+        pooled_proj = output["query_features"].mean(dim=1).float()
         a_loss = align_loss(pooled_proj, output["adapted_text"].float(), is_anomalous, scale=20)
 
         total_loss = (
@@ -163,7 +163,7 @@ class AnomalyVLMTrainer:
 
     def train_epoch(self, dataloader: DataLoader, epoch: int, save_dir: str | None = None, save_every_steps: int = 1000) -> dict:
         self.model.train()
-        self.model.clip_model.eval()
+        self.model.dino_model.eval()
 
         self.optimizer.zero_grad()
         running = {"total": 0.0, "ce": 0.0, "bce": 0.0, "dice": 0.0, "align": 0.0}
@@ -225,7 +225,7 @@ class AnomalyVLMTrainer:
         os.makedirs(save_dir, exist_ok=True)
         # 1. Save LoRA + resized <SEG> embeddings
         self.model.vlm_backbone.save_adapters(os.path.join(save_dir, "vlm_adapters"))
-        # 2. Save the trainable CLIP and VLM adapters and mask head
+        # 2. Save the trainable DINO/VLM adapters and mask head
         torch.save(
             {
                 "visual_residual_projector": self.model.visual_residual_projector.state_dict(),
@@ -259,6 +259,8 @@ def main():
     # Normal references are still drawn from the 'train' split inside VisADataset.
     train_ds = MMRADDataset(
         root_dir=args.data_root,           # e.g. "data/MMR-AD"
+        # subdatasets=["mvtec"],
+        use_cot=True,
         exclude_subdatasets=["visa"],      # Keep VisA 100% held-out for eval
         k_shot=args.k_shot,
         mask_size=256,
