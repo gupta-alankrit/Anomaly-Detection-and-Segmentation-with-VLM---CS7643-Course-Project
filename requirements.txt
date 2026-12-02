@@ -1,0 +1,8 @@
+# Tested with Python 3.12 and a CUDA build of PyTorch.
+torch==2.14.1
+transformers==5.22.2
+peft==0.22.0
+open_clip_torch==3.3.0
+numpy==2.5.4
+pillow==13.0.0
+scikit-learn==1.9.1

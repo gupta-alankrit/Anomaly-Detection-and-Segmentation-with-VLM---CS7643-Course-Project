@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+results/
+data/feature_cache/
+data/hf_cache/
+*.pt
+*.npy
+*.npz
+
+# development driver still in use; delete after the current run
+run_main.sh
