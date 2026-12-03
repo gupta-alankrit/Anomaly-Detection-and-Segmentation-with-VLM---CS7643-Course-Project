@@ -17,7 +17,9 @@ def main():
     parser.add_argument("--direction", required=True, choices=("mvtec_to_visa", "visa_to_mvtec"))
     parser.add_argument("--shots", type=int, choices=(0, 1, 2, 4), default=1,
                         help="healthy references shown together at test time (default: 1)")
-    parser.add_argument("--mask-head", choices=("sam", "clip"), default="sam")
+    parser.add_argument("--mask-head", choices=("sam", "clip", "clip-patches"), default="sam")
+    parser.add_argument("--seg", action=argparse.BooleanOptionalAction, default=None,
+                        help="condition the learned mask head on Qwen’s <SEG> state (default: on)")
     parser.add_argument("--multiscale", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--reuse-baseline", action="store_true",
                         help="use the final VLM checkpoint from this direction's original transfer run")
@@ -25,15 +27,21 @@ def main():
                         help="also evaluate the three completed baseline SAM heads (single-scale SAM only)")
     parser.add_argument("--dry-run", action="store_true", help="print stages and paths without reading or writing runs")
     args = parser.parse_args()
-    if args.reuse_sam_heads and (not args.reuse_baseline or args.mask_head != "sam" or args.multiscale):
-        parser.error("--reuse-sam-heads requires --reuse-baseline, --mask-head sam and --no-multiscale")
+    if args.mask_head == "clip-patches" and args.seg:
+        parser.error("--seg requires a learned mask head (sam or clip)")
+    use_seg = args.seg if args.seg is not None else args.mask_head != "clip-patches"
+    if args.reuse_sam_heads and (not args.reuse_baseline or args.mask_head != "sam" or args.multiscale or not use_seg):
+        parser.error("--reuse-sam-heads requires --reuse-baseline, --mask-head sam and --no-multiscale with SEG enabled")
     train, test = args.direction.split("_to_")
     source = config.RUNS / args.direction
     scale = "multi" if args.multiscale else "single"
     mode = "baseline" if args.reuse_baseline else "fresh"
     if args.reuse_sam_heads:
         mode += "_heads"
-    name = f"ablations/{args.direction}/{args.mask_head}_{scale}_{args.shots}shot_{mode}"
+    head = {"sam": "sam", "clip": "clip_query", "clip-patches": "clip_patches"}[args.mask_head]
+    if not use_seg and args.mask_head != "clip-patches":
+        head += "_no_seg"
+    name = f"ablations/{args.direction}/{head}_{scale}_{args.shots}shot_{mode}"
     print("Output:", config.RUNS / name, flush=True)
 
     def stage(script, *options):
@@ -44,6 +52,8 @@ def main():
 
     options = ["--name", name]
     training = ["--train", train, "--shots", args.shots, "--mask-head", args.mask_head]
+    if not use_seg and args.mask_head != "clip-patches":
+        training.append("--no-seg")
     if args.multiscale:
         training.append("--multiscale")
     if args.reuse_baseline:
@@ -62,7 +72,7 @@ def main():
             path = source / f"mask_head_seg_map_residual_seed{seed}.pt"
             if not path.is_file() or torch.load(path, map_location="cpu", weights_only=False)["step"] != config.MASK["steps"]:
                 parser.error(f"Final baseline SAM head is not ready: {path}")
-    if args.multiscale and args.mask_head == "sam":
+    if args.multiscale:
         for dataset in (train, test):
             for size in (252, 140):
                 cache_args = ("cache_clip_features.py", "--dataset", dataset, "--size", size)
@@ -79,7 +89,8 @@ def main():
     if args.reuse_sam_heads:
         stage("evaluate.py", *options, "--heads", source, "--baseline-heads-only")
     else:
-        stage("train_mask.py", *options)
+        if args.mask_head != "clip-patches":
+            stage("train_mask.py", *options)
         stage("evaluate.py", *options)
     stage("evaluate_text.py", *options)
 

@@ -39,6 +39,7 @@ class MaskInputs:
                                   + [stores[1]["score"][n] for n in range(len(self.test_pairs))])
 
         # From SAM and CLIP
+        self.query_head = settings.get("mask_head") == "clip_query"
         self.clip_inputs = None
         multiscale = settings.get("multiscale", False)
         if settings.get("mask_head") == "clip":
@@ -47,8 +48,9 @@ class MaskInputs:
             self.masks = {k: np.load(CLIP_CACHE[k] / "mask_256.npy", mmap_mode="r") for k in records}
             self.valid = {k: np.load(CLIP_CACHE[k] / "valid.npy", mmap_mode="r") for k in records}
             return
-        self.sam = {self.train: sam_features(sam, self.train, records[self.train], self.pair["query"][self.train_pairs]),
-                    self.test: sam_features(sam, self.test, records[self.test], self.pair["query"][self.test_pairs])}
+        if sam is not None:
+            self.sam = {self.train: sam_features(sam, self.train, records[self.train], self.pair["query"][self.train_pairs]),
+                        self.test: sam_features(sam, self.test, records[self.test], self.pair["query"][self.test_pairs])}
         self.clip = {k: PatchComparison(k, layers, multiscale) for k in (self.train, self.test)}
         raw, scaled = zip(*(self.clip[self.dataset_of(index)].maps(self.pair["query"][index], self.refs(index))
                             for index in (self.train_pairs, self.test_pairs)))
@@ -61,6 +63,10 @@ class MaskInputs:
         if index[0] < self.n_train:
             return self.train_refs[index]
         return self.test_refs[index - self.n_train]
+
+    def patch_scores(self, index):
+        """The same scaled CLIP map passed as the dense map input to SAM."""
+        return self.scaled_map[index].float().to(self.device)
 
     def raw(self, index):
         if self.clip_inputs is None:
@@ -88,12 +94,18 @@ class MaskInputs:
         if self.clip_inputs is not None:
             features, text = self.clip_inputs.batch(dataset, queries, self.refs(index))
             return (features, text, self.seg[index].float().to(self.device)), self.truth(index).float()
+        if self.query_head:
+            matcher = self.clip[dataset]
+            query = F.normalize(fetch(matcher.layers[-1], queries).float(), dim=-1)
+            residual, valid, _ = matcher.compare(queries, self.refs(index), last_layer_only=True)
+            inputs = (query, residual[:, :, 0], valid, self.patch_scores(index), self.seg[index].float().to(self.device))
+            return inputs, self.truth(index).float()
         features = None
         if with_features:
             residual, valid, _ = self.clip[dataset].compare(queries, self.refs(index))
             features = (residual, valid)
         inputs = (fetch(self.sam[dataset], queries).float(), self.seg[index].float().to(self.device),
-                  self.scaled_map[index].float().to(self.device), features)
+                  self.patch_scores(index), features)
         return inputs, self.truth(index).float()
 
     @torch.inference_mode()

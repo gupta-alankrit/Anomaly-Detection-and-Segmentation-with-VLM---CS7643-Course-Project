@@ -36,11 +36,13 @@ class PatchComparison:
         self.mask256 = np.load(folder / "mask_256.npy", mmap_mode="r")  # ground-truth masks
 
     @torch.no_grad()
-    def compare(self, queries, references):
+    def compare(self, queries, references, last_layer_only=False):
         """Returns residual [n,1369,layers,1024], valid [n,1369] and the distance map [n,1369]."""
         residual, distance = [], 0
         refs = np.asarray(references).reshape(len(queries), -1)
-        for layer, bank in enumerate(self.layers):
+        layers = range(len(self.layers) - 1, len(self.layers)) if last_layer_only else range(len(self.layers))
+        for layer in layers:
+            bank = self.layers[layer]
             q = F.normalize(fetch(bank, queries).float(), dim=-1)
             if refs.shape[1] == 0:
                 residual.append(torch.zeros_like(q))
@@ -60,7 +62,7 @@ class PatchComparison:
                 better = value > best
                 nearest = torch.where(better[..., None], r.gather(1, where[..., None].expand_as(q)), nearest)
                 best = torch.maximum(best, value)
-            distance = distance + (1 - best) / len(self.layers)
+            distance = distance + (1 - best) / len(layers)
             residual.append(q - nearest)
         return torch.stack(residual, 2), fetch(self.valid, queries), distance
 

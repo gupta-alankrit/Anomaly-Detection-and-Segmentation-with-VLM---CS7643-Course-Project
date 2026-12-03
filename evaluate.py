@@ -27,6 +27,9 @@ from metrics import MEASURES, evaluate_group
 from train_mask import build_head
 
 MAP_ALONE = "anomaly map alone"
+PATCH_ONLY = "CLIP patches alone"
+# Twice the median patch distance on the log-scaled map, fixed across datasets.
+PATCH_CUT = float(np.log(2.0))
 TITLES = dict(p_aupr="P-AUPR", p_aupr_end_to_end="end to end", p_auroc="P-AUROC", dice="Dice",
               dice_end_to_end="end to end", healthy_mask_area="Healthy area", i_auroc="I-AUROC",
               i_auroc_mask="from mask", i_auroc_both="both", label_balanced_accuracy="Label BAcc")
@@ -43,7 +46,7 @@ def score_version(data, groups, version, seed, scorer, cut):
 def spread(results, version, category=None):
     """[runs, measures] in %: one row per seed (per reference for the anomaly map alone)."""
     rows = [r for r in results if r["arm"] == version and category in (None, r["category"])]
-    key = "trial" if version == MAP_ALONE else "seed"
+    key = "trial" if version in (MAP_ALONE, PATCH_ONLY) else "seed"
     return 100 * np.array([[np.nanmean([r[m] for r in rows if r[key] == k]) for m in MEASURES]
                            for k in sorted({r[key] for r in rows})])
 
@@ -61,13 +64,18 @@ def main():
     run = config.RUNS / args.name
     map_only = args.layers != cfg["clip_layers"]
     settings = json.loads((run / "config.json").read_text())
-    sam = None if settings.get("mask_head") == "clip" else SamModel.from_pretrained(cfg["sam_id"]).to("cuda").eval().requires_grad_(False)
+    mask_head = settings.get("mask_head", "sam")
+    sam = None
+    if mask_head == "sam" and not map_only:
+        sam = SamModel.from_pretrained(cfg["sam_id"]).to("cuda").eval().requires_grad_(False)
     data = MaskInputs(run, sam, args.layers)
     groups = data.test_groups()
 
     results = score_version(data, groups, MAP_ALONE, -1, data.raw, None)
-    files = [] if map_only else sorted((args.heads or run).glob("mask_head_*.pt"))
-    if args.baseline_heads_only:
+    if mask_head != "clip":  # historical ViT-B/16 runs have their own feature pipeline
+        results += score_version(data, groups, PATCH_ONLY, -1, data.patch_scores, PATCH_CUT)
+    files = [] if map_only or mask_head == "clip_patches" else sorted((args.heads or run).glob("mask_head_*.pt"))
+    if args.baseline_heads_only and mask_head == "sam" and not map_only:
         files = [(args.heads or run) / f"mask_head_seg_map_residual_seed{seed}.pt" for seed in range(3)]
     for file in files:
         state = torch.load(file, map_location="cuda", weights_only=False)

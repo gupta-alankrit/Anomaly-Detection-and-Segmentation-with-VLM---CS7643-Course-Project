@@ -53,7 +53,8 @@ def main():
     parser.add_argument("--test-references", type=int, default=config.VLM["test_references"])
     parser.add_argument("--checkpoint", type=Path, default=None, help="trained LoRA folder (with state.pt) to reuse")
     parser.add_argument("--shots", type=int, choices=(0, 1, 2, 4), default=1)
-    parser.add_argument("--mask-head", choices=("sam", "clip"), default="sam")
+    parser.add_argument("--mask-head", choices=("sam", "clip", "clip-patches"), default="sam")
+    parser.add_argument("--no-seg", action="store_true", help="disable Qwen conditioning in the mask head")
     parser.add_argument("--multiscale", action="store_true")
     args = parser.parse_args()
 
@@ -61,7 +62,11 @@ def main():
     test = args.test or ("mvtec" if args.train == "visa" else "visa")
     settings = dict(cfg, train=args.train, test=test, use_reference=not args.no_reference, use_type=not args.no_type)
     if args.shots != 1 or args.mask_head != "sam" or args.multiscale:
-        settings.update(shots=args.shots, mask_head=args.mask_head, multiscale=args.multiscale)
+        # Older runs recorded "clip" for the learned ViT-B/16 head.
+        head = {"sam": "sam", "clip": "clip_query", "clip-patches": "clip_patches"}[args.mask_head]
+        settings.update(shots=args.shots, mask_head=head, multiscale=args.multiscale)
+    if args.no_seg:
+        settings["mask_use_seg"] = False
     if args.train_categories or args.test_categories:
         assert not set(args.train_categories or []) & set(args.test_categories or []), "A category is in both lists."
         settings.update(train_categories=args.train_categories, test_categories=args.test_categories)

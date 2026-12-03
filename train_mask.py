@@ -34,6 +34,9 @@ def version_name(use_seg, use_map, use_residual):
 
 
 def build_head(sam, version, cfg):
+    if version in ("clip_query", "clip_query+seg"):
+        from arch.query_patch_head import QueryPatchHead
+        return QueryPatchHead(cfg["seg_width"], version.endswith("+seg"))
     if version == "clip":
         from arch.clip_pipeline import ClipDecoder
         return ClipDecoder(cfg["seg_width"], 3 if cfg["multiscale"] else 1)
@@ -57,12 +60,20 @@ def main():
 
     cfg = dict(config.MASK, steps=args.steps)
     run = config.RUNS / args.name
-    version = version_name(not args.no_seg, not args.no_map, not args.no_residual)
     settings = json.loads((run / "config.json").read_text())
+    use_seg = settings.get("mask_use_seg", True) and not args.no_seg
+    version = version_name(use_seg, not args.no_map, not args.no_residual)
     cfg["multiscale"] = settings.get("multiscale", False)
+    if settings.get("mask_head") == "clip_patches":
+        print("CLIP patches have no mask parameters to train. Next: evaluate.py --name", args.name)
+        return
     if settings.get("mask_head") == "clip":
         version = "clip"
-    sam = None if version == "clip" else SamModel.from_pretrained(cfg["sam_id"]).to("cuda").eval().requires_grad_(False)
+    if settings.get("mask_head") == "clip_query":
+        if args.no_map or args.no_residual:
+            parser.error("--no-map and --no-residual are SAM ablations")
+        version = "clip_query+seg" if use_seg else "clip_query"
+    sam = None if settings.get("mask_head") in ("clip", "clip_query") else SamModel.from_pretrained(cfg["sam_id"]).to("cuda").eval().requires_grad_(False)
     data = MaskInputs(run, sam, cfg["clip_layers"])
     cfg["seg_width"] = data.seg.shape[1]
     if sam is not None:
