@@ -1,0 +1,88 @@
+"""Train and evaluate one cross-dataset FlawTrace ablation."""
+import argparse
+import fcntl
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+import config
+
+ROOT = Path(__file__).resolve().parent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--direction", required=True, choices=("mvtec_to_visa", "visa_to_mvtec"))
+    parser.add_argument("--shots", type=int, choices=(0, 1, 2, 4), default=1,
+                        help="healthy references shown together at test time (default: 1)")
+    parser.add_argument("--mask-head", choices=("sam", "clip"), default="sam")
+    parser.add_argument("--multiscale", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--reuse-baseline", action="store_true",
+                        help="use the final VLM checkpoint from this direction's original transfer run")
+    parser.add_argument("--reuse-sam-heads", action="store_true",
+                        help="also evaluate the three completed baseline SAM heads (single-scale SAM only)")
+    parser.add_argument("--dry-run", action="store_true", help="print stages and paths without reading or writing runs")
+    args = parser.parse_args()
+    if args.reuse_sam_heads and (not args.reuse_baseline or args.mask_head != "sam" or args.multiscale):
+        parser.error("--reuse-sam-heads requires --reuse-baseline, --mask-head sam and --no-multiscale")
+    train, test = args.direction.split("_to_")
+    source = config.RUNS / args.direction
+    scale = "multi" if args.multiscale else "single"
+    mode = "baseline" if args.reuse_baseline else "fresh"
+    if args.reuse_sam_heads:
+        mode += "_heads"
+    name = f"ablations/{args.direction}/{args.mask_head}_{scale}_{args.shots}shot_{mode}"
+    print("Output:", config.RUNS / name, flush=True)
+
+    def stage(script, *options):
+        cmd = [sys.executable, str(ROOT / script), *map(str, options)]
+        print(shlex.join(cmd), flush=True)
+        if not args.dry_run:
+            subprocess.run(cmd, cwd=ROOT, check=True)
+
+    options = ["--name", name]
+    training = ["--train", train, "--shots", args.shots, "--mask-head", args.mask_head]
+    if args.multiscale:
+        training.append("--multiscale")
+    if args.reuse_baseline:
+        checkpoint = source / f"checkpoint_{config.VLM['steps']}"
+        if not args.dry_run:
+            if not (checkpoint / "state.pt").is_file():
+                parser.error(f"Final baseline checkpoint is not ready: {checkpoint}")
+            settings = json.loads((source / "config.json").read_text())
+            expected = dict(config.VLM, train=train, test=test, use_reference=True, use_type=True)
+            if settings != expected:
+                parser.error(f"{source} does not have the default transfer training settings")
+        training += ["--checkpoint", checkpoint]
+    if args.reuse_sam_heads and not args.dry_run:
+        import torch
+        for seed in range(3):
+            path = source / f"mask_head_seg_map_residual_seed{seed}.pt"
+            if not path.is_file() or torch.load(path, map_location="cpu", weights_only=False)["step"] != config.MASK["steps"]:
+                parser.error(f"Final baseline SAM head is not ready: {path}")
+    if args.multiscale and args.mask_head == "sam":
+        for dataset in (train, test):
+            for size in (252, 140):
+                cache_args = ("cache_clip_features.py", "--dataset", dataset, "--size", size)
+                if args.dry_run:
+                    stage(*cache_args)
+                    continue
+                folder = config.CLIP_CACHE[dataset].with_name(f"{dataset}_clip_vit_l14_{size}")
+                folder.mkdir(parents=True, exist_ok=True)
+                with (folder / ".build.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    stage(*cache_args)
+    stage("train_vlm.py", *options, *training)
+    stage("run_vlm.py", *options)
+    if args.reuse_sam_heads:
+        stage("evaluate.py", *options, "--heads", source, "--baseline-heads-only")
+    else:
+        stage("train_mask.py", *options)
+        stage("evaluate.py", *options)
+    stage("evaluate_text.py", *options)
+
+
+if __name__ == "__main__":
+    main()

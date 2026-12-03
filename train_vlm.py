@@ -31,7 +31,7 @@ import torch
 
 import config
 from arch.vlm import AnomalyVLM
-from data.datasets import build_pairs, category_pools, defect_types, load_records, save_pairs, write_csv
+from data.datasets import build_pairs, category_pools, defect_types, inference_references, load_records, save_pairs, write_csv
 from reproducibility import restore_rng, rng_state, seed_run
 
 
@@ -52,11 +52,16 @@ def main():
     parser.add_argument("--test-categories", nargs="+", default=None, help="default: all")
     parser.add_argument("--test-references", type=int, default=config.VLM["test_references"])
     parser.add_argument("--checkpoint", type=Path, default=None, help="trained LoRA folder (with state.pt) to reuse")
+    parser.add_argument("--shots", type=int, choices=(0, 1, 2, 4), default=1)
+    parser.add_argument("--mask-head", choices=("sam", "clip"), default="sam")
+    parser.add_argument("--multiscale", action="store_true")
     args = parser.parse_args()
 
     cfg = dict(config.VLM, steps=args.steps, test_references=args.test_references)
     test = args.test or ("mvtec" if args.train == "visa" else "visa")
     settings = dict(cfg, train=args.train, test=test, use_reference=not args.no_reference, use_type=not args.no_type)
+    if args.shots != 1 or args.mask_head != "sam" or args.multiscale:
+        settings.update(shots=args.shots, mask_head=args.mask_head, multiscale=args.multiscale)
     if args.train_categories or args.test_categories:
         assert not set(args.train_categories or []) & set(args.test_categories or []), "A category is in both lists."
         settings.update(train_categories=args.train_categories, test_categories=args.test_categories)
@@ -76,11 +81,15 @@ def main():
     test_table, mask_table = build_pairs(train_pools, test_pools, records[test], cfg["seed"],
                                          cfg["test_references"], cfg["mask_refs_per_defect"],
                                          cfg["mask_healthy_per_category"])
+    test_table = inference_references(test_table, test_pools, args.shots, cfg["seed"])
     save_pairs(run / "pairs.npz", test_table, mask_table, args.train, test)
     categories = list(train_pools)
     print(f"train on {args.train}: {len(categories)} categories · test on {test}: {len(test_table['query'])} pairs")
     if args.checkpoint:   # link the trained LoRA into the run folder; nothing is trained
-        step = torch.load(args.checkpoint / "state.pt", map_location="cpu", weights_only=False)["step"]
+        state = torch.load(args.checkpoint / "state.pt", map_location="cpu", weights_only=False)
+        step = state["step"]
+        if state.get("log"):
+            write_csv(run / "train_log.csv", state["log"])
         link = run / f"checkpoint_{step}"
         if not link.exists():
             link.symlink_to(args.checkpoint.resolve(), target_is_directory=True)

@@ -13,6 +13,7 @@ answers No), Dice, mask area on healthy images, I-AUROC from the VLM, from the m
 and the balanced accuracy of the Yes/No label.
 """
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
@@ -53,20 +54,24 @@ def main():
     parser.add_argument("--heads", type=Path, default=None, help="folder with mask_head_*.pt (default: the run)")
     parser.add_argument("--layers", type=int, nargs="+", default=config.MASK["clip_layers"])
     parser.add_argument("--out", default=None, help="prefix of the output files (default: none)")
+    parser.add_argument("--baseline-heads-only", action="store_true", help="score the three default full SAM heads")
     args = parser.parse_args()
 
     cfg = config.MASK
     run = config.RUNS / args.name
     map_only = args.layers != cfg["clip_layers"]
-    sam = SamModel.from_pretrained(cfg["sam_id"]).to("cuda").eval().requires_grad_(False)
+    settings = json.loads((run / "config.json").read_text())
+    sam = None if settings.get("mask_head") == "clip" else SamModel.from_pretrained(cfg["sam_id"]).to("cuda").eval().requires_grad_(False)
     data = MaskInputs(run, sam, args.layers)
     groups = data.test_groups()
 
-    results = score_version(data, groups, MAP_ALONE, -1, lambda index: data.raw_map[index].float().cuda(), None)
+    results = score_version(data, groups, MAP_ALONE, -1, data.raw, None)
     files = [] if map_only else sorted((args.heads or run).glob("mask_head_*.pt"))
+    if args.baseline_heads_only:
+        files = [(args.heads or run) / f"mask_head_seg_map_residual_seed{seed}.pt" for seed in range(3)]
     for file in files:
         state = torch.load(file, map_location="cuda", weights_only=False)
-        head = build_head(sam, state["arm"], cfg).to("cuda")
+        head = build_head(sam, state["arm"], state.get("settings", cfg)).to("cuda")
         head.load_state_dict(state["head"])
         results += score_version(data, groups, state["arm"], state["seed"], lambda index: data.predict(head, index), 0.0)
         print(f"scored {file.name} (step {state['step']})", flush=True)

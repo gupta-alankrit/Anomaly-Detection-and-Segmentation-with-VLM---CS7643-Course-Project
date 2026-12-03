@@ -76,6 +76,10 @@ def main():
     settings = json.loads((run / "config.json").read_text())
     train, test = settings["train"], settings["test"]
     cfg = dict(config.VLM, **{k: v for k, v in settings.items() if k in config.VLM})
+    # Bound the number of images per generation batch for two- and four-shot prompts.
+    train_batch = cfg["eval_batch"]
+    if settings.get("shots", 1) > 1:
+        cfg["eval_batch"] = max(1, cfg["eval_batch"] * 2 // (1 + settings["shots"]))
     records = {k: load_records(k) for k in ("visa", "mvtec")}
     types = {k: defect_types(k, records[k]) for k in records}
     test_table, mask_table = load_pairs(run / "pairs.npz")
@@ -99,7 +103,7 @@ def main():
     write_csv(run / "test_results.csv", results)
     write_csv(run / "test_scores.csv", [dict(
         category=test_table["category"][n], trial=int(test_table["trial"][n]), row=int(test_table["query"][n]),
-        reference=int(test_table["reference"][n]), label=int(test_table["label"][n]), score=score[n],
+        reference=json.dumps(test_table["reference"][n].tolist()), label=int(test_table["label"][n]), score=score[n],
         seg_found=int(store["found"][n]), written=store["text"][n],
         true_type=types[test].get(records[test][test_table["query"][n]]["image"], "")) for n in range(n_pairs)])
 
@@ -127,6 +131,7 @@ def main():
                   f"{rate(typed, 'type_overlap'):12.1f}")
 
     if not args.test_only:
+        cfg["eval_batch"] = train_batch
         vlm.score_pairs(train, mask_table, run / f"{train}_mask_states.pt", f"{train} mask-training", step)
         (run / "complete.json").write_text(json.dumps(dict(steps=step, test_pairs=n_pairs,
                                                            mask_pairs=len(mask_table["query"]))))

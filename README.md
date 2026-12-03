@@ -101,3 +101,27 @@ reported as mean ± SD over three mask-head seeds, each averaged over the refere
 | `--steps 0` | `train_vlm.py` | Original VLM, no LoRA training |
 | `--no-reference` | `train_vlm.py` | VLM sees only the query image |
 | `--no-type` | `train_vlm.py` | Answer without the defect type |
+
+## Cross-dataset ablations
+
+After the ordinary 518 px feature caches are ready, run one configuration per command.
+To compare inference shot counts using the exact VLM and all three SAM heads from a completed baseline:
+
+```bash
+for shots in 0 1 2 4; do
+    python run_ablation.py --direction mvtec_to_visa --mask-head sam --no-multiscale \
+        --shots "$shots" --reuse-baseline --reuse-sam-heads
+done
+```
+
+To train the experimental OpenCLIP head against the VLM from the reverse transfer:
+
+```bash
+python run_ablation.py --direction visa_to_mvtec --mask-head clip --multiscale --shots 2 --reuse-baseline
+```
+
+Omit both reuse flags to train from scratch. With only `--reuse-baseline`, the runner reads the final LoRA checkpoint for the chosen direction and trains three mask heads. Add `--dry-run` to see every command and output path. Each combination writes under `results/final/ablations/<direction>/`, with the usual VLM states, generated text, per-query scores, per-category and per-seed segmentation metrics, and text summary. The checkpoint and head reuse options read from the original transfer folder.
+
+- **Shots** apply only at inference. Training keeps the baseline one-reference pairs. Each nonzero-shot trial uses one fixed set of distinct healthy training images per target category for both Qwen and patch matching. Two- and four-shot sets extend the same trial's one-shot reference. Zero-shot scores each query once, supplies only the query to Qwen, and zeros reference distances and residuals.
+- **SAM** uses the baseline ViT-L/14 layers at 518 px. Multiscale adds 252 and 140 px encodings aligned to the same patch grid. Matching averages cosine similarities across scales before choosing the reference patch at each layer. The runner builds these smaller, shared disk caches on first use.
+- **CLIP** uses the OpenCLIP ViT-B/16 patch-and-text decoder from `model_experimentation`, conditioned on FlawTrace's Qwen `<SEG>` states. Its single-scale input is 224 px. Multiscale uses the branch's 224, 112 and 64 px inputs. This branch uses OpenCLIP throughout the decoder. Head comparisons therefore also change the visual features used for segmentation.

@@ -15,6 +15,7 @@ Writes results/final/<name>/mask_head_<version>_seed<k>.pt, with the full traini
 Run the same command again to continue an interrupted training.
 """
 import argparse
+import json
 import time
 
 import numpy as np
@@ -33,6 +34,9 @@ def version_name(use_seg, use_map, use_residual):
 
 
 def build_head(sam, version, cfg):
+    if version == "clip":
+        from arch.clip_pipeline import ClipDecoder
+        return ClipDecoder(cfg["seg_width"], 3 if cfg["multiscale"] else 1)
     return MaskHead(sam, "seg" in version, "map" in version, "residual" in version, layers=len(cfg["clip_layers"]),
                     feature_width=cfg["feature_width"], feature_dropout=cfg["feature_dropout"])
 
@@ -54,9 +58,15 @@ def main():
     cfg = dict(config.MASK, steps=args.steps)
     run = config.RUNS / args.name
     version = version_name(not args.no_seg, not args.no_map, not args.no_residual)
-    sam = SamModel.from_pretrained(cfg["sam_id"]).to("cuda").eval().requires_grad_(False)
+    settings = json.loads((run / "config.json").read_text())
+    cfg["multiscale"] = settings.get("multiscale", False)
+    if settings.get("mask_head") == "clip":
+        version = "clip"
+    sam = None if version == "clip" else SamModel.from_pretrained(cfg["sam_id"]).to("cuda").eval().requires_grad_(False)
     data = MaskInputs(run, sam, cfg["clip_layers"])
-    sam.vision_encoder = None   # only the decoder is needed from here on
+    cfg["seg_width"] = data.seg.shape[1]
+    if sam is not None:
+        sam.vision_encoder = None   # only the decoder is needed from here on
     torch.cuda.empty_cache()
 
     label, category = data.pair["label"][data.train_pairs], data.pair["category"][data.train_pairs]
@@ -97,7 +107,7 @@ def main():
             n_defective = cfg["batch"] - cfg["healthy_in_batch"]
             index = np.concatenate([[rng.choice(defective[c]) for c in rng.choice(categories, n_defective)],
                                     rng.choice(healthy, cfg["healthy_in_batch"], replace=False)])
-            inputs, truth = data.batch(index, head.features is not None)
+            inputs, truth = data.batch(index, getattr(head, "features", None) is not None)
             loss, bce, dice = mask_loss(head(*inputs), truth, cfg["bce_weight"], cfg["dice_weight"],
                                         cfg["defect_pixel_weight"])
             optimizer.zero_grad(set_to_none=True)

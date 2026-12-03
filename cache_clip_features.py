@@ -25,16 +25,18 @@ def square(im):
     w,h=im.size
     return ImageOps.expand(im,(0,0,max(w,h)-w,max(w,h)-h))
 class Images(torch.utils.data.Dataset):
-    def __init__(self,root,records): self.root,self.records=Path(root),records
+    def __init__(self,root,records,size=SIZE):
+        self.root,self.records,self.size=Path(root),records,size
     def __len__(self): return len(self.records)
     def __getitem__(self,i):
+        size,grid=self.size,self.size//PATCH
         r=self.records[i]
         with Image.open(self.root/r["image"]) as im:
             photo=square(im.convert("RGB")); content=square(Image.new("L",im.size,255))
-        x=torch.from_numpy(np.asarray(photo.resize((SIZE,SIZE),Image.Resampling.BICUBIC)).copy()).permute(2,0,1).float()/255
+        x=torch.from_numpy(np.asarray(photo.resize((size,size),Image.Resampling.BICUBIC)).copy()).permute(2,0,1).float()/255
         x=(x-torch.tensor(MEAN)[:,None,None])/torch.tensor(STD)[:,None,None]
-        cells=lambda a:(np.asarray(a.resize((SIZE,SIZE),Image.Resampling.NEAREST))>0).reshape(GRID,PATCH,GRID,PATCH)
-        valid=cells(content).any((1,3)).ravel(); coverage=np.zeros(GRID*GRID,np.float16); mask=np.zeros((256,256),bool)
+        cells=lambda a:(np.asarray(a.resize((size,size),Image.Resampling.NEAREST))>0).reshape(grid,PATCH,grid,PATCH)
+        valid=cells(content).any((1,3)).ravel(); coverage=np.zeros(grid*grid,np.float16); mask=np.zeros((256,256),bool)
         if r["mask"]:
             with Image.open(self.root/r["mask"]) as im: truth=square(im.convert("L"))
             assert truth.size==photo.size, f"Mask and image sizes differ for {r['image']}"
@@ -55,17 +57,17 @@ def mvtec_records(root):
                 rows.append(dict(row=len(rows),object=category,split=split,label="anomaly" if m["anomaly"] else "normal",
                                  image=m["img_path"],mask=m["mask_path"] if m["anomaly"] else "",type=m["specie_name"]))
     return rows
-def build_model():
+def build_model(size=SIZE):
     local=Path.home()/".cache/clip/ViT-L-14-336px.pt"
     if local.is_file():   # the OpenAI file already on the Linux workstation
         state=torch.jit.load(str(local),map_location="cpu").state_dict()
         for k in ("input_resolution","context_length","vocab_size"): state.pop(k,None)
-        model=open_clip.create_model("ViT-L-14-336",force_image_size=SIZE,force_quick_gelu=True)
+        model=open_clip.create_model("ViT-L-14-336",force_image_size=size,force_quick_gelu=True)
         open_clip.model.resize_pos_embed(state,model); model.load_state_dict(state)
     else:                 # downloaded once by open_clip
-        model=open_clip.create_model("ViT-L-14-336",pretrained="openai",force_image_size=SIZE,force_quick_gelu=True)
+        model=open_clip.create_model("ViT-L-14-336",pretrained="openai",force_image_size=size,force_quick_gelu=True)
     visual=model.visual.eval().requires_grad_(False).cuda()
-    assert tuple(visual.image_size)==(SIZE,SIZE) and tuple(visual.grid_size)==(GRID,GRID) and visual.pool_type=="tok"
+    assert tuple(visual.image_size)==(size,size) and tuple(visual.grid_size)==(size//PATCH,size//PATCH) and visual.pool_type=="tok"
     return visual
 def write_json(path,data):
     partial=path.with_suffix(".tmp"); partial.write_text(json.dumps(data,indent=2)); partial.replace(path)
@@ -76,21 +78,25 @@ def main():
     p.add_argument("--data-root",default=None); p.add_argument("--out",default=None)
     p.add_argument("--batch",type=int,default=16); p.add_argument("--workers",type=int,default=8)
     p.add_argument("--limit",type=int,default=0,help="cache only the first n rows (quick check)")
+    p.add_argument("--size", type=int, choices=(518, 252, 140), default=518)
     a=p.parse_args()
+    size, grid = a.size, a.size // PATCH
     root=Path(a.data_root or DATA_ROOTS[a.dataset]); cache=Path(a.out or CLIP_CACHE[a.dataset])
+    if size != 518 and a.out is None:
+        cache = cache.with_name(f"{a.dataset}_clip_vit_l14_{size}")
     records=visa_records(root) if a.dataset=="visa" else mvtec_records(root)
     if a.limit: records=records[:a.limit]
     n=len(records); assert all((root/r["image"]).is_file() and (not r["mask"] or (root/r["mask"]).is_file()) for r in records), f"Images missing under {root}"
     assert torch.cuda.is_available(), "A CUDA GPU is required."
-    specs={f"layer_{l:02d}":((n,GRID*GRID,WIDTH),"float16") for l in LAYERS}
-    specs.update(image_embedding=((n,768),"float16"),valid=((n,GRID*GRID),"bool"),coverage=((n,GRID*GRID),"float16"),mask_256=((n,256,256),"bool"))
-    cfg=dict(format_version=1,dataset=a.dataset,model="open_clip ViT-L-14-336, OpenAI weights, quick GELU",rows=n,image_size=SIZE,patch_size=PATCH,grid=[GRID,GRID],layers=list(LAYERS),
-             preprocessing="RGB; black pad right/bottom to square; PIL bicubic to 518; CLIP normalization",
-             positions="24 x 24 positional embedding resized to 37 x 37 by open_clip",dtype_forward="CUDA float32, stored as float16",
+    specs={f"layer_{l:02d}":((n,grid*grid,WIDTH),"float16") for l in LAYERS}
+    specs.update(image_embedding=((n,768),"float16"),valid=((n,grid*grid),"bool"),coverage=((n,grid*grid),"float16"),mask_256=((n,256,256),"bool"))
+    cfg=dict(format_version=1,dataset=a.dataset,model="open_clip ViT-L-14-336, OpenAI weights, quick GELU",rows=n,image_size=size,patch_size=PATCH,grid=[grid,grid],layers=list(LAYERS),
+             preprocessing=f"RGB; black pad right/bottom to square; PIL bicubic to {size}; CLIP normalization",
+             positions=f"24 x 24 positional embedding resized to {grid} x {grid} by open_clip",dtype_forward="CUDA float32, stored as float16",
              layer_NN="patch tokens after transformer block NN, before ln_post; class token removed; not normalized",
              image_embedding="ln_post and projection of the class token after block 24, before L2 normalization",
              head="head.pt holds ln_post and proj; proj(ln_post(layer_24)) gives patch tokens in the text space",
-             valid="cell overlaps the unpadded photo",coverage="annotated fraction of each 14-pixel cell after nearest resize of the padded mask to 518",
+             valid="cell overlaps the unpadded photo",coverage=f"annotated fraction of each 14-pixel cell after nearest resize of the padded mask to {size}",
              mask_256="mask padded like the image; nearest resize to 256; positive values",
              arrays={k:dict(shape=list(s),dtype=d) for k,(s,d) in specs.items()},torch_version=str(torch.__version__),open_clip_version=open_clip.__version__)
     cache.mkdir(parents=True,exist_ok=True); config_file,state,done=cache/"config.json",cache/"progress.json",cache/"complete.json"
@@ -109,9 +115,9 @@ def main():
         with (cache/"manifest.csv").open("w",newline="") as f:
             w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(records)
         write_json(config_file,cfg);write_json(state,dict(next_row=0))
-    visual=build_model()
+    visual=build_model(size)
     torch.save(dict(ln_post=visual.ln_post.state_dict(),proj=visual.proj.detach().cpu()),cache/"head.pt")
-    loader=torch.utils.data.DataLoader(torch.utils.data.Subset(Images(root,records),range(start,n)),batch_size=a.batch,num_workers=a.workers,shuffle=False)
+    loader=torch.utils.data.DataLoader(torch.utils.data.Subset(Images(root,records,size),range(start,n)),batch_size=a.batch,num_workers=a.workers,shuffle=False)
     row=start; began=time.time(); flushed=start
     with torch.inference_mode():
         for x,valid,coverage,mask in loader:
@@ -121,7 +127,7 @@ def main():
             end=row+len(x)
             for l,t in zip(LAYERS,o["image_intermediates"]):
                 data=t.to(torch.float16).cpu().numpy()
-                assert data.shape==(len(x),GRID*GRID,WIDTH) and np.isfinite(data).all(), f"Invalid layer {l} at row {row}"
+                assert data.shape==(len(x),grid*grid,WIDTH) and np.isfinite(data).all(), f"Invalid layer {l} at row {row}"
                 arrays[f"layer_{l:02d}"][row:end]=data
             arrays["image_embedding"][row:end]=embedding.to(torch.float16).cpu().numpy()
             arrays["valid"][row:end]=valid.numpy();arrays["coverage"][row:end]=coverage.numpy();arrays["mask_256"][row:end]=mask.numpy()
