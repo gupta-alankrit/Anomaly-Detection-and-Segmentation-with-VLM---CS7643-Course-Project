@@ -10,6 +10,8 @@ Three things are read from the model:
 """
 import time
 
+import numpy as np
+
 import torch
 import torch.nn.functional as F
 from peft import LoraConfig, PeftModel, get_peft_model
@@ -30,7 +32,6 @@ class AnomalyVLM:
         """
         self.records, self.types, self.cfg, self.device = records, types, settings, device
         self.use_reference = use_reference
-        self.prompt = config.PROMPT_WITH_REFERENCE if use_reference else config.PROMPT_NO_REFERENCE
         self.answer_defect = config.ANSWER_DEFECT_WITH_TYPE if use_type else config.ANSWER_DEFECT_NO_TYPE
         self.forced_start = config.FORCED_START_WITH_TYPE if use_type else config.FORCED_START_NO_TYPE
 
@@ -84,10 +85,17 @@ class AnomalyVLM:
             return im.copy()
 
     def chat(self, dataset, query, reference, name):
-        images = [self.photo(dataset, reference)] if self.use_reference else []
+        refs = np.atleast_1d(reference) if self.use_reference else []
+        images = [self.photo(dataset, int(row)) for row in refs]
+        prompt = config.PROMPT_NO_REFERENCE
+        if len(refs) == 1:
+            prompt = config.PROMPT_WITH_REFERENCE
+        elif len(refs) > 1:
+            prompt = (f"The first {len(refs)} images show normal samples of {{name}} with no defects. "
+                      "Does the last image show {name} with any defect or anomaly? Answer Yes or No, then describe it.")
         images.append(self.photo(dataset, query))
         content = [{"type": "image", "image": im} for im in images]
-        content.append({"type": "text", "text": self.prompt.format(name=name)})
+        content.append({"type": "text", "text": prompt.format(name=name)})
         return [{"role": "user", "content": content}]
 
     def answer(self, dataset, query, name):
@@ -166,7 +174,7 @@ class AnomalyVLM:
         began = time.time()
         for k, part in enumerate(batches):
             name = NAMES[pairs["category"][part[0]]]
-            chats = [self.chat(dataset, int(pairs["query"][n]), int(pairs["reference"][n]), name) for n in part]
+            chats = [self.chat(dataset, int(pairs["query"][n]), pairs["reference"][n], name) for n in part]
             inputs = self._encode(chats, generation_prompt=True)
             start = self.tokenizer.encode(self.forced_start.format(name=name), add_special_tokens=False)
             full = self.tokenizer.encode(self.answer_defect.format(name=name, types="scratch", seg=self.cfg["seg_token"]),
@@ -210,7 +218,7 @@ class AnomalyVLM:
         for j in range(0, len(rows), self.cfg["eval_batch"]):
             part = rows[j:j + self.cfg["eval_batch"]]
             names = [NAMES[pairs["category"][n]] if named else self.cfg["unnamed"] for n in part]
-            chats = [self.chat(dataset, int(pairs["query"][n]), int(pairs["reference"][n]), name)
+            chats = [self.chat(dataset, int(pairs["query"][n]), pairs["reference"][n], name)
                      for n, name in zip(part, names)]
             inputs = self._encode(chats, generation_prompt=True)
             with torch.autocast("cuda", dtype=torch.bfloat16):

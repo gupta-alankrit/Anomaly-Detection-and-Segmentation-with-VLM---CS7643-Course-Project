@@ -100,3 +100,23 @@ def load_pairs(path):
     """Returns (test table, mask-training table)."""
     with np.load(path) as z:
         return tuple({k: z[f"{part}_{k}"] for k in PAIR_KEYS} for part in ("test", "mask"))
+
+
+def inference_references(table, pools, shots, seed):
+    """Anchor nested shot sets to the baseline trial's first reference."""
+    if shots == 1:
+        return table
+    if shots == 0:
+        table = {k: v[table["trial"] == 0] for k, v in table.items()}
+    refs = np.empty((len(table["query"]), shots), dtype=np.int64)
+    rng = np.random.default_rng(seed)
+    if shots:
+        for category, pool in pools.items():
+            for trial in np.unique(table["trial"]):
+                rows = (table["category"] == category) & (table["trial"] == trial)
+                first = table["reference"][rows][0]
+                others = pool["reference"][pool["reference"] != first]
+                if len(others) < shots - 1:
+                    raise ValueError(f"{category} has fewer than {shots} normal references")
+                refs[rows] = [first, *rng.permutation(others)[:shots - 1]]
+    return dict(table, reference=refs)

@@ -8,7 +8,9 @@ import json
 import numpy as np
 import torch
 
-from arch.clip_features import PatchComparison, fetch
+from arch.clip_features import PatchComparison, fetch, resize_maps
+import torch.nn.functional as F
+from config import CLIP_CACHE
 from arch.sam_head import sam_features
 from data.datasets import PAIR_KEYS, load_pairs, load_records
 
@@ -22,7 +24,8 @@ class MaskInputs:
 
         test_table, mask_table = load_pairs(run / "pairs.npz")
         self.n_train = len(mask_table["query"])
-        self.pair = {k: np.concatenate([mask_table[k], test_table[k]]) for k in PAIR_KEYS}
+        self.pair = {k: np.concatenate([mask_table[k], test_table[k]]) for k in PAIR_KEYS if k != "reference"}
+        self.train_refs, self.test_refs = mask_table["reference"], test_table["reference"]
         self.train_pairs = np.arange(self.n_train)
         self.test_pairs = np.arange(self.n_train, len(self.pair["query"]))
 
@@ -36,26 +39,58 @@ class MaskInputs:
                                   + [stores[1]["score"][n] for n in range(len(self.test_pairs))])
 
         # From SAM and CLIP
+        self.clip_inputs = None
+        multiscale = settings.get("multiscale", False)
+        if settings.get("mask_head") == "clip":
+            from arch.clip_pipeline import ClipInputs
+            self.clip_inputs = ClipInputs(records, multiscale, device)
+            self.masks = {k: np.load(CLIP_CACHE[k] / "mask_256.npy", mmap_mode="r") for k in records}
+            self.valid = {k: np.load(CLIP_CACHE[k] / "valid.npy", mmap_mode="r") for k in records}
+            return
         self.sam = {self.train: sam_features(sam, self.train, records[self.train], self.pair["query"][self.train_pairs]),
                     self.test: sam_features(sam, self.test, records[self.test], self.pair["query"][self.test_pairs])}
-        self.clip = {k: PatchComparison(k, layers) for k in (self.train, self.test)}
-        raw, scaled = zip(*(self.clip[self.dataset_of(index)].maps(self.pair["query"][index], self.pair["reference"][index])
+        self.clip = {k: PatchComparison(k, layers, multiscale) for k in (self.train, self.test)}
+        raw, scaled = zip(*(self.clip[self.dataset_of(index)].maps(self.pair["query"][index], self.refs(index))
                             for index in (self.train_pairs, self.test_pairs)))
         self.raw_map, self.scaled_map = torch.cat(raw), torch.cat(scaled)   # [pairs,256,256], float16, on the CPU
 
     def dataset_of(self, index):
         return self.train if index[0] < self.n_train else self.test
 
+    def refs(self, index):
+        if index[0] < self.n_train:
+            return self.train_refs[index]
+        return self.test_refs[index - self.n_train]
+
+    def raw(self, index):
+        if self.clip_inputs is None:
+            return self.raw_map[index].float().to(self.device)
+        parts = []
+        for start in range(0, len(index), 8):
+            part = index[start:start + 8]
+            (features, _, _), _ = self.batch(part, False)
+            queries = self.pair["query"][part]
+            valid = fetch(self.valid[self.dataset_of(part)], queries).reshape(-1, 1, 37, 37)
+            valid = F.adaptive_max_pool2d(valid.float(), 14).flatten(1).bool()
+            raw, _ = resize_maps(features.reference_distance, valid, 14)
+            parts.append(raw)
+        return torch.cat(parts).float().to(self.device)
+
     def truth(self, index):
+        if self.clip_inputs is not None:
+            return fetch(self.masks[self.dataset_of(index)], self.pair["query"][index])
         return fetch(self.clip[self.dataset_of(index)].mask256, self.pair["query"][index])
 
     def batch(self, index, with_features):
         """Returns (SAM features, <SEG> states, scaled anomaly maps, difference features or None), true masks."""
         dataset = self.dataset_of(index)
         queries = self.pair["query"][index]
+        if self.clip_inputs is not None:
+            features, text = self.clip_inputs.batch(dataset, queries, self.refs(index))
+            return (features, text, self.seg[index].float().to(self.device)), self.truth(index).float()
         features = None
         if with_features:
-            residual, valid, _ = self.clip[dataset].compare(queries, self.pair["reference"][index])
+            residual, valid, _ = self.clip[dataset].compare(queries, self.refs(index))
             features = (residual, valid)
         inputs = (fetch(self.sam[dataset], queries).float(), self.seg[index].float().to(self.device),
                   self.scaled_map[index].float().to(self.device), features)
@@ -65,7 +100,10 @@ class MaskInputs:
     def predict(self, head, index, batch=32):
         """Mask logits [n,256,256] of the given pairs."""
         head.eval()
-        parts = [head(*self.batch(index[j:j + batch], head.features is not None)[0]) for j in range(0, len(index), batch)]
+        if self.clip_inputs is not None:
+            batch = min(batch, 8)
+        with_features = getattr(head, "features", None) is not None
+        parts = [head(*self.batch(index[j:j + batch], with_features)[0]) for j in range(0, len(index), batch)]
         return torch.cat(parts)
 
     def test_groups(self):
