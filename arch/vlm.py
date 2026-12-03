@@ -94,7 +94,9 @@ class AnomalyVLM:
         r = self.records[dataset][query]
         if r["label"] != "anomaly":
             return config.ANSWER_HEALTHY.format(name=name)
-        return self.answer_defect.format(name=name, types=self.types[dataset][r["image"]], seg=self.cfg["seg_token"])
+        defect_type = self.types[dataset][r["image"]]
+        template = self.answer_defect if defect_type else config.ANSWER_DEFECT_NO_TYPE
+        return template.format(name=name, types=defect_type, seg=self.cfg["seg_token"])
 
     def _encode(self, chats, generation_prompt):
         return self.processor.apply_chat_template(

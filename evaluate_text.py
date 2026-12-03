@@ -25,13 +25,13 @@ def group_measures(rows):
     score = np.array([float(r["score"]) for r in rows])
     says_yes = score > 0
     precision, recall, f1 = label_precision_recall_f1(label, says_yes)
-    defective = [r for r in rows if r["label"] == "1"]
+    typed = [r for r in rows if r["label"] == "1" and r["true_type"].strip()]
     return dict(
         i_auroc=i_auroc(label, score), label_accuracy=label_accuracy(label, says_yes),
         label_balanced_accuracy=label_balanced_accuracy(label, says_yes),
         label_precision=precision, label_recall=recall, label_f1=f1,
-        type_exact_match=float(np.mean([type_exact_match(r["written"], r["true_type"]) for r in defective])),
-        type_rouge_l=float(np.mean([rouge_l(r["written"], r["true_type"]) for r in defective])))
+        type_exact_match=float(np.mean([type_exact_match(r["written"], r["true_type"]) for r in typed])) if typed else np.nan,
+        type_rouge_l=float(np.mean([rouge_l(r["written"], r["true_type"]) for r in typed])) if typed else np.nan)
 
 
 def main():

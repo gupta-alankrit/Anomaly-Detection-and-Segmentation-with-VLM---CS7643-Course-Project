@@ -52,8 +52,9 @@ def text_check(vlm, dataset, pairs, per_category, seed):
             found = pattern.fullmatch(written)
             said_yes = written.startswith("Yes")
             wrote = set(found.group(2).split(", ")) if found and found.group(2) else set()
-            truth = set(vlm.types[dataset][vlm.records[dataset][query]["image"]].split(", ")) if defective else set()
-            judged = defective and said_yes
+            defect_type = vlm.types[dataset][vlm.records[dataset][query]["image"]] if defective else ""
+            truth = set(defect_type.split(", ")) if defect_type else set()
+            judged = bool(truth) and said_yes
             result.append(dict(
                 category=pairs["category"][n], named=int(named), row=query, label=int(defective), generated=written,
                 expected=vlm.answer(dataset, query, name).replace(vlm.cfg["seg_token"], "<SEG>"),
