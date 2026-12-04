@@ -23,8 +23,11 @@ def main():
     parser.add_argument("--seg", action=argparse.BooleanOptionalAction, default=None,
                         help="condition the learned mask head on Qwen’s <SEG> state (default: on)")
     parser.add_argument("--multiscale", action=argparse.BooleanOptionalAction, default=False)
-    parser.add_argument("--reuse-baseline", action="store_true",
+    reuse = parser.add_mutually_exclusive_group()
+    reuse.add_argument("--reuse-baseline", action="store_true",
                         help="use the final VLM checkpoint from this direction's original transfer run")
+    reuse.add_argument("--reuse-vlm-from", type=Path, metavar="RUN",
+                       help="use a trained run's final VLM checkpoint (run folder relative to results/final)")
     parser.add_argument("--reuse-sam-heads", action="store_true",
                         help="also evaluate the three completed baseline SAM heads (single-scale SAM only)")
     parser.add_argument("--dry-run", action="store_true", help="print stages and paths without reading or writing runs")
@@ -40,6 +43,11 @@ def main():
     source = config.RUNS / args.direction
     scale = "multi" if args.multiscale else "single"
     mode = "baseline" if args.reuse_baseline else "fresh"
+    if args.reuse_vlm_from is not None:
+        if args.reuse_vlm_from.is_absolute() or ".." in args.reuse_vlm_from.parts or not args.reuse_vlm_from.parts:
+            parser.error("--reuse-vlm-from expects a run folder relative to results/final")
+        source = config.RUNS / args.reuse_vlm_from
+        mode = f"reused/from/{args.reuse_vlm_from}"
     if args.reuse_sam_heads:
         mode += "_heads"
     head = {"sam": "sam", "dino": "dino", "clip": "clip_query", "clip-patches": "clip_patches"}[args.mask_head]
@@ -64,15 +72,25 @@ def main():
         training.append("--no-seg")
     if args.multiscale:
         training.append("--multiscale")
-    if args.reuse_baseline:
+    if args.reuse_baseline or args.reuse_vlm_from is not None:
         checkpoint = source / f"checkpoint_{config.VLM['steps']}"
         if not args.dry_run:
             if not (checkpoint / "state.pt").is_file():
-                parser.error(f"Final baseline checkpoint is not ready: {checkpoint}")
-            settings = json.loads((source / "config.json").read_text())
+                parser.error(f"Final VLM checkpoint is not ready: {checkpoint}")
+            try:
+                settings = json.loads((source / "config.json").read_text())
+            except (OSError, ValueError) as error:
+                parser.error(f"Cannot read {source / 'config.json'}: {error}")
+            if not isinstance(settings, dict):
+                parser.error(f"Expected a settings object in {source / 'config.json'}")
             expected = dict(config.VLM, train=train, test=test, use_reference=True, use_type=True)
-            if settings != expected:
-                parser.error(f"{source} does not have the default transfer training settings")
+            ignored = set()
+            if args.reuse_vlm_from is not None:
+                ignored = {"shots", "mask_head", "mask_use_seg", "multiscale", "embedding"}
+            mismatches = sorted(key for key in (settings.keys() | expected.keys()) - ignored
+                                if key not in settings or key not in expected or settings[key] != expected[key])
+            if mismatches:
+                parser.error(f"{source} has incompatible settings: {', '.join(mismatches)}")
         training += ["--checkpoint", checkpoint]
     if args.reuse_sam_heads and not args.dry_run:
         import torch
