@@ -100,10 +100,9 @@ def main():
                 parser.error(f"Final baseline SAM head is not ready: {path}")
     sizes = ([518] if args.embedding else []) + ([252, 140] if args.multiscale else [])
     embedding = args.embedding or "clip"
-    cache_script = f"cache_clip_features.py"
     for dataset in (train, test):
         for size in sizes:
-            cache_args = (cache_script, "--dataset", dataset, "--size", size)
+            cache_args = ("cache_clip_features.py", "--embedding", embedding, "--dataset", dataset, "--size", size)
             if args.dry_run:
                 stage(*cache_args)
                 continue

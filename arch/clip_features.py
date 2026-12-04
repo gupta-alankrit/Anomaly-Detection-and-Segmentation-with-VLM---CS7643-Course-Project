@@ -29,8 +29,11 @@ class PatchComparison:
         self.extra_layers = []
         for size in (252, 140) if multiscale else ():
             extra = feature_cache(dataset, embedding, size)
-            if not (extra / "complete.json").exists() or (folder / "manifest.csv").read_bytes() != (extra / "manifest.csv").read_bytes():
-                raise ValueError(f"Missing or incompatible {size}px cache for {dataset}")
+            if not (extra / "complete.json").is_file():
+                raise FileNotFoundError(f"Incomplete {embedding} cache at {extra}. Run cache_clip_features.py "
+                                        f"--embedding {embedding} --dataset {dataset} --size {size}.")
+            if (folder / "manifest.csv").read_bytes() != (extra / "manifest.csv").read_bytes():
+                raise ValueError(f"Cache manifests differ: {extra / 'manifest.csv'} and {folder / 'manifest.csv'}")
             self.extra_layers.append([np.load(extra / f"layer_{l:02d}.npy", mmap_mode="r") for l in layers])
         self.valid = np.load(folder / "valid.npy", mmap_mode="r")       # cells inside the photo (not padding)
         self.mask256 = np.load(folder / "mask_256.npy", mmap_mode="r")  # ground-truth masks
