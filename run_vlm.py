@@ -80,7 +80,7 @@ def main():
     train_batch = cfg["eval_batch"]
     if settings.get("shots", 1) > 1:
         cfg["eval_batch"] = max(1, cfg["eval_batch"] * 2 // (1 + settings["shots"]))
-    records = {k: load_records(k) for k in ("visa", "mvtec")}
+    records = {k: load_records(k, settings.get("embedding", "clip")) for k in ("visa", "mvtec")}
     types = {k: defect_types(k, records[k]) for k in records}
     test_table, mask_table = load_pairs(run / "pairs.npz")
 

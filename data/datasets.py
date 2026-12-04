@@ -1,13 +1,12 @@
 """VisA and MVTec records, defect types and the fixed lists of (query, reference) pairs.
 
-Row numbers always refer to `manifest.csv` in the dataset's CLIP feature cache, so a row
-number identifies the image, its cached CLIP features, its SAM features and its mask.
+Row numbers follow the dataset manifest shared by the embedding caches and masks.
 """
 import csv
 
 import numpy as np
 
-from config import CLIP_CACHE, DATA_ROOTS
+from config import feature_cache, DATA_ROOTS
 
 PAIR_KEYS = ("category", "query", "reference", "trial", "label")
 
@@ -24,9 +23,9 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def load_records(dataset):
+def load_records(dataset, embedding="clip"):
     """One dict per image: object, split (train/test), label (normal/anomaly), image, mask."""
-    return read_csv(CLIP_CACHE[dataset] / "manifest.csv")
+    return read_csv(feature_cache(dataset, embedding) / "manifest.csv")
 
 
 def defect_types(dataset, records):

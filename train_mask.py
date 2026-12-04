@@ -41,7 +41,9 @@ def build_head(sam, version, cfg):
         from arch.clip_pipeline import ClipDecoder
         return ClipDecoder(cfg["seg_width"], 3 if cfg["multiscale"] else 1)
     return MaskHead(sam, "seg" in version, "map" in version, "residual" in version, layers=len(cfg["clip_layers"]),
-                    feature_width=cfg["feature_width"], feature_dropout=cfg["feature_dropout"])
+                    feature_width=cfg["feature_width"], feature_dropout=cfg["feature_dropout"],
+                    seg_width=cfg.get("seg_width", 2048), dino_decoder=version.startswith("dino+"),
+                    patch_image=bool(cfg.get("embedding")))
 
 
 def head_file(run, version, seed):
@@ -61,12 +63,15 @@ def main():
     cfg = dict(config.MASK, steps=args.steps)
     run = config.RUNS / args.name
     settings = json.loads((run / "config.json").read_text())
+    cfg["embedding"] = settings.get("embedding")
     use_seg = settings.get("mask_use_seg", True) and not args.no_seg
     version = version_name(use_seg, not args.no_map, not args.no_residual)
     cfg["multiscale"] = settings.get("multiscale", False)
     if settings.get("mask_head") == "clip_patches":
         print("CLIP patches have no mask parameters to train. Next: evaluate.py --name", args.name)
         return
+    if settings.get("mask_head") == "dino":
+        version = f"dino+{version}"
     if settings.get("mask_head") == "clip":
         version = "clip"
     if settings.get("mask_head") == "clip_query":
@@ -95,8 +100,8 @@ def main():
         rng = seed_run(seed)
         head = build_head(sam, version, cfg).to("cuda")
         new = head.new_parameters()
-        from_sam = [p for p in head.parameters() if all(p is not q for q in new)]
-        optimizer = torch.optim.AdamW([dict(params=from_sam, lr=cfg["lr_decoder"]), dict(params=new, lr=cfg["lr_new"])],
+        decoder_params = [p for p in head.parameters() if all(p is not q for q in new)]
+        optimizer = torch.optim.AdamW([dict(params=decoder_params, lr=cfg["lr_decoder"]), dict(params=new, lr=cfg["lr_new"])],
                                       weight_decay=cfg["weight_decay"])
         schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda s: min(1, (s + 1) / cfg["warmup_steps"]))
         log, first = [], 1

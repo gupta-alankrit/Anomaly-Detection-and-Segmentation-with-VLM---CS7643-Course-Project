@@ -42,11 +42,10 @@ class FeaturePrompt(nn.Module):
 
 class MaskHead(nn.Module):
     def __init__(self, sam, use_seg=True, use_map=True, use_residual=True, layers=4, feature_width=64,
-                 feature_dropout=0.1, seg_width=2048):
+                 feature_dropout=0.1, seg_width=2048, dino_decoder=False, patch_image=False):
         super().__init__()
         self.use_seg, self.use_map = use_seg, use_map
         self.features = FeaturePrompt(layers, small=feature_width, dropout=feature_dropout) if use_residual else None
-        self.decoder = copy.deepcopy(sam.mask_decoder).requires_grad_(True)
         if use_map:
             self.map_input = copy.deepcopy(sam.prompt_encoder.mask_embed).requires_grad_(True)
             self.gain = nn.Parameter(torch.tensor(4.0))
@@ -57,23 +56,34 @@ class MaskHead(nn.Module):
                                          nn.Linear(1024, 256))
         else:   # one learned prompt for every image, starting from SAM's "not a point" embedding
             self.token = nn.Parameter(sam.prompt_encoder.not_a_point_embed.weight.detach().clone().reshape(1, 256))
+        self.image_proj = nn.Conv2d(1024, 256, 1) if patch_image else None
+        self.dino_decoder = dino_decoder
+        if dino_decoder:
+            from arch.dino_mask_head import DinoSpatialDecoder
+            self.decoder = DinoSpatialDecoder(in_channels=256, condition_dim=256)
+        else:
+            self.decoder = copy.deepcopy(sam.mask_decoder).requires_grad_(True)
         self.register_buffer("position", sam.get_image_wide_positional_embeddings().detach().clone())
 
     def new_parameters(self):
-        """Parameters that do not come from SAM; they get the larger learning rate."""
-        from_sam = {id(p) for p in self.decoder.parameters()}
+        """New prompt parameters get the larger rate. Both decoders use the decoder rate."""
+        decoder_rate = {id(p) for p in self.decoder.parameters()}
         if self.use_map:
-            from_sam |= {id(p) for p in self.map_input.parameters()}
-        return [p for p in self.parameters() if id(p) not in from_sam]
+            decoder_rate |= {id(p) for p in self.map_input.parameters()}
+        return [p for p in self.parameters() if id(p) not in decoder_rate]
 
     def forward(self, image, seg, area, features=None):
         """image [B,256,64,64] SAM features, seg [B,2048], area [B,256,256] scaled anomaly map,
         features = (residual, valid) -> mask logits [B,256,256]."""
+        if self.image_proj is not None:
+            image = F.interpolate(self.image_proj(image), (64, 64), mode="bilinear", align_corners=False)
         n = len(image)
         sparse = self.project(seg) if self.use_seg else self.token.expand(n, -1)
         dense = self.map_input(self.gain * area[:, None]) if self.use_map else self.no_map.expand(n, -1, 64, 64)
         if self.features is not None:
             dense = dense + self.features(*features)
+        if self.dino_decoder:
+            return self.decoder.decode(image + dense, sparse, area.shape[-2:])[:, 0]
         masks, _ = self.decoder(image_embeddings=image, image_positional_embeddings=self.position.expand(n, -1, -1, -1),
                                 sparse_prompt_embeddings=sparse[:, None, None], dense_prompt_embeddings=dense,
                                 multimask_output=False)

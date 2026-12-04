@@ -4,6 +4,7 @@ Pairs are numbered in one list: the mask-training pairs (training dataset) first
 (test dataset). `batch(index)` returns the head's inputs and the true masks for those pair numbers.
 """
 import json
+import math
 
 import numpy as np
 import torch
@@ -20,7 +21,7 @@ class MaskInputs:
         assert (run / "complete.json").exists(), "Run run_vlm.py to the end first."
         settings = json.loads((run / "config.json").read_text())
         self.train, self.test, self.device = settings["train"], settings["test"], device
-        records = {k: load_records(k) for k in (self.train, self.test)}
+        records = {k: load_records(k, settings.get("embedding", "clip")) for k in (self.train, self.test)}
 
         test_table, mask_table = load_pairs(run / "pairs.npz")
         self.n_train = len(mask_table["query"])
@@ -38,7 +39,7 @@ class MaskInputs:
         self.yes_score = np.array([stores[0]["score"][n] for n in range(self.n_train)]
                                   + [stores[1]["score"][n] for n in range(len(self.test_pairs))])
 
-        # From SAM and CLIP
+        # Cached segmentation inputs
         self.query_head = settings.get("mask_head") == "clip_query"
         self.clip_inputs = None
         multiscale = settings.get("multiscale", False)
@@ -48,11 +49,12 @@ class MaskInputs:
             self.masks = {k: np.load(CLIP_CACHE[k] / "mask_256.npy", mmap_mode="r") for k in records}
             self.valid = {k: np.load(CLIP_CACHE[k] / "valid.npy", mmap_mode="r") for k in records}
             return
-        if sam is not None:
+        self.embedding = settings.get("embedding")
+        if sam is not None and self.embedding is None:
             self.sam = {self.train: sam_features(sam, self.train, records[self.train], self.pair["query"][self.train_pairs]),
                         self.test: sam_features(sam, self.test, records[self.test], self.pair["query"][self.test_pairs])}
-        self.clip = {k: PatchComparison(k, layers, multiscale) for k in (self.train, self.test)}
-        raw, scaled = zip(*(self.clip[self.dataset_of(index)].maps(self.pair["query"][index], self.refs(index))
+        self.patches = {k: PatchComparison(k, layers, multiscale, self.embedding or "clip") for k in (self.train, self.test)}
+        raw, scaled = zip(*(self.patches[self.dataset_of(index)].maps(self.pair["query"][index], self.refs(index))
                             for index in (self.train_pairs, self.test_pairs)))
         self.raw_map, self.scaled_map = torch.cat(raw), torch.cat(scaled)   # [pairs,256,256], float16, on the CPU
 
@@ -65,7 +67,7 @@ class MaskInputs:
         return self.test_refs[index - self.n_train]
 
     def patch_scores(self, index):
-        """The same scaled CLIP map passed as the dense map input to SAM."""
+        """The same scaled patch map passed as the dense map input to SAM."""
         return self.scaled_map[index].float().to(self.device)
 
     def raw(self, index):
@@ -85,7 +87,7 @@ class MaskInputs:
     def truth(self, index):
         if self.clip_inputs is not None:
             return fetch(self.masks[self.dataset_of(index)], self.pair["query"][index])
-        return fetch(self.clip[self.dataset_of(index)].mask256, self.pair["query"][index])
+        return fetch(self.patches[self.dataset_of(index)].mask256, self.pair["query"][index])
 
     def batch(self, index, with_features):
         """Returns (SAM features, <SEG> states, scaled anomaly maps, difference features or None), true masks."""
@@ -95,16 +97,22 @@ class MaskInputs:
             features, text = self.clip_inputs.batch(dataset, queries, self.refs(index))
             return (features, text, self.seg[index].float().to(self.device)), self.truth(index).float()
         if self.query_head:
-            matcher = self.clip[dataset]
+            matcher = self.patches[dataset]
             query = F.normalize(fetch(matcher.layers[-1], queries).float(), dim=-1)
             residual, valid, _ = matcher.compare(queries, self.refs(index), last_layer_only=True)
             inputs = (query, residual[:, :, 0], valid, self.patch_scores(index), self.seg[index].float().to(self.device))
             return inputs, self.truth(index).float()
         features = None
         if with_features:
-            residual, valid, _ = self.clip[dataset].compare(queries, self.refs(index))
+            residual, valid, _ = self.patches[dataset].compare(queries, self.refs(index))
             features = (residual, valid)
-        inputs = (fetch(self.sam[dataset], queries).float(), self.seg[index].float().to(self.device),
+        if self.embedding:
+            patches = fetch(self.patches[dataset].layers[-1], queries).float()
+            side = math.isqrt(patches.shape[1])
+            image = F.normalize(patches, dim=-1).transpose(1, 2).reshape(len(queries), -1, side, side)
+        else:
+            image = fetch(self.sam[dataset], queries).float()
+        inputs = (image, self.seg[index].float().to(self.device),
                   self.patch_scores(index), features)
         return inputs, self.truth(index).float()
 

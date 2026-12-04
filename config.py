@@ -13,6 +13,18 @@ SAM_CACHE = {k: PROJECT / "data/feature_cache" / f"{k}_sam_vit_b_1024" for k in 
 HF_CACHE = PROJECT / "data/hf_cache"
 RUNS = PROJECT / "results/final"
 
+DINO_MODEL = "facebook/dinov2-large"
+
+
+def feature_cache(dataset, embedding="clip", size=518):
+    base = CLIP_CACHE[dataset]
+    if embedding == "clip":
+        return base if size == 518 else base.with_name(f"{dataset}_clip_vit_l14_{size}")
+    if embedding == "dino":
+        return base.with_name(f"{dataset}_dinov2_large_{size}")
+    raise ValueError(f"Unknown embedding: {embedding}")
+
+
 # The name written into the prompt for every category.
 NAMES = {
     "candle": "candle", "capsules": "capsules", "cashew": "cashew", "chewinggum": "chewing gum",

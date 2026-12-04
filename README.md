@@ -86,6 +86,7 @@ reported as mean ± SD over three mask-head seeds, each averaged over the refere
 | `arch/sam_head.py` | Mask head and its loss |
 | `metrics.py` | Every reported measure |
 | `cache_clip_features.py` | Stage 0: cache CLIP features |
+| `cache_dino_features.py` | Stage 0: cache DINOv2-L/14 features |
 | `train_vlm.py`, `run_vlm.py` | Stages 1 and 2: the VLM |
 | `train_mask.py` | Stage 3: the mask head |
 | `evaluate.py`, `evaluate_text.py` | Stage 4: results |
@@ -130,10 +131,43 @@ done
 
 The learned CLIP head adds a trainable correction to the scaled patch map. It scores each normalized final-layer query patch embedding and its matched-reference residual using two weight vectors predicted from the prompt. The query embeddings are available at every shot count. With `--seg` (default for learned heads) the prompt is the Qwen state. With `--no-seg` the model learns one shared prompt. Both use identical visual inputs, loss and training schedule. Compare the `clip_query+seg` and `clip_query` rows across their run folders using ungated pixel metrics. The same flags control SAM's sparse prompt. Qwen still produces the Yes/No score for the end-to-end metrics in either setting.
 
-Omit both reuse flags to train from scratch. With only `--reuse-baseline`, the runner reads the final LoRA checkpoint for the chosen direction and trains three heads for either learned head. The patch-only arm requires no mask training. Add `--dry-run` to see every command and output path. Each combination writes under `results/final/ablations/<direction>/`, with the usual VLM states, generated text, per-query scores, per-category and per-seed segmentation metrics, and text summary. The checkpoint and head reuse options read from the original transfer folder.
+To compare the SAM decoder with the convolutional decoder from `arch/dino_mask_head.py`, use the same completed transfer VLM for both runs.
+
+```bash
+for head in sam dino; do
+    python run_ablation.py --direction mvtec_to_visa --mask-head "$head" --shots 1 --reuse-baseline
+done
+```
+
+Both arms receive the frozen SAM ViT-B image embedding, the same CLIP ViT-L/14 reference map and residuals, and the same Qwen prompt projection. They share the sampling, optimizer rates, loss, three training seeds and 256 × 256 targets. SAM fine-tunes its pretrained two-way attention decoder. The `dino` arm adds the dense prompt to the image grid, uses the sparse prompt for FiLM (channel-wise scale and shift), and trains four transposed-convolution blocks from scratch. These blocks expand the 64 × 64 grid to 1024 × 1024 before resizing logits to 256 × 256. The standalone `DinoMaskHead` also accepts DINO patches and adapted normal/anomaly text embeddings. The ablation bypasses that input path to keep the backbones fixed.
+
+Compare the `seg+map+residual` and `dino+seg+map+residual` rows in the two `summary.csv` files. Use ungated `p_aupr` and `dice` for segmentation quality. The per-seed, per-category and per-reference rows in `results.csv` support paired comparisons. A gap includes the effect of SAM decoder pretraining.
+
+### Cross the embedding encoder with the mask decoder
+
+With a completed transfer VLM checkpoint, run all four combinations on the same split, shots and training seeds.
+
+```bash
+for embedding in clip dino; do
+    for head in sam dino; do
+        python run_ablation.py --direction mvtec_to_visa --embedding "$embedding" \
+            --mask-head "$head" --shots 1 --reuse-baseline
+    done
+done
+```
+
+Explicit `--embedding clip` selects OpenAI CLIP ViT-L/14. `--embedding dino` selects DINOv2-L/14 (`facebook/dinov2-large`). Each encoder supplies both query and reference patches throughout segmentation. The decoder's image input uses L2-normalized block-24 query patches, a trainable 1 × 1 projection from 1024 to 256 channels, and bilinear resizing from 37 × 37 to 64 × 64. The anomaly map and reference residuals use blocks 6, 12, 18 and 24 with the same patch matching, padding and resolution. Each encoder uses its own pretrained input normalization. Qwen sees the same RGB images and supplies the language state and Yes/No score in all four arms. The `--mask-head clip` query scorer and `clip-patches` map-only arm also accept either embedding.
+
+To precompute the DINO caches directly, run `python cache_dino_features.py --dataset visa` and `python cache_dino_features.py --dataset mvtec`. The default size is 518 px. For multiscale, repeat both commands with `--size 252` and `--size 140`. Rerunning the same command resumes from its saved progress.
+
+The runner builds each encoder's caches once per dataset and resolution and shares them across heads. Allow roughly 180 GB for an additional 518 px encoder cache across VisA and MVTec. Multiscale also caches 252 and 140 px features for reference matching. Omitting `--embedding` selects the original SAM image embedding plus CLIP reference features and preserves the original run paths. Use `--reuse-baseline` to share the VLM. The original SAM head checkpoints lack the learned patch projection and only apply to the original inputs.
+
+Explicit runs have a `clip_emb_` or `dino_emb_` directory prefix. Their segmentation CSVs include `embedding` and `mask_head`. For each embedding, subtract the convolutional decoder's ungated P-AUPR or Dice from SAM's, pairing by seed, category and trial in `results.csv`. The difference between those two gaps measures how the decoder advantage changes with the embedding.
+
+Omit both reuse flags to train from scratch. With only `--reuse-baseline`, the runner reads the final LoRA checkpoint for the chosen direction and trains three heads for the selected learned head. The patch-only arm requires no mask training. Add `--dry-run` to see every command and output path. Each combination writes under `results/final/ablations/<direction>/`, with the usual VLM states, generated text, per-query scores, per-category and per-seed segmentation metrics, and text summary. The checkpoint and head reuse options read from the original transfer folder.
 
 - **Shots** apply only at inference. Training keeps the baseline one-reference pairs. Each nonzero-shot trial uses one fixed set of distinct healthy training images per target category for both Qwen and patch matching. Two- and four-shot sets extend the same trial's one-shot reference. Zero-shot scores each query once, supplies only the query to Qwen, and zeros reference distances and residuals.
-- **All heads** use the baseline ViT-L/14 layers at 518 px. Multiscale adds 252 and 140 px encodings aligned to the same patch grid. Matching averages cosine similarities across scales before choosing the reference patch at each layer. The runner builds these smaller, shared disk caches on first use.
+- **By default, all heads** use the baseline ViT-L/14 layers at 518 px. Multiscale adds 252 and 140 px encodings aligned to the same patch grid. Matching averages cosine similarities across scales before choosing the reference patch at each layer. The runner builds these smaller, shared disk caches on first use.
 - **Decoder comparison**. In every SAM evaluation, compare `CLIP patches alone` and `seg+map+residual` in the same `results.csv`. Both arms share the query, references, CLIP features, matching, VLM scores and ground truth. The patch-only arm outputs the scaled 256 × 256 CLIP distance map that SAM receives as a dense prompt. SAM also uses its image embedding, residual features and Qwen prompt during decoding. The ungated pixel metrics measure segmentation alone. The end-to-end columns apply the same VLM decision to both arms.
 - **Binary masks**. Patch-only Dice and healthy area use a fixed cutoff of log(2) on the scaled map (twice the median patch distance before interpolation). SAM uses its usual zero-logit cutoff. P-AUPR and P-AUROC use continuous scores. At zero shots the reference-distance map is zero everywhere, giving an empty patch-only mask.
 - **Existing runs**. After a baseline finishes, run `python evaluate.py --name mvtec_to_visa --out decoder_comparison` (or use `visa_to_mvtec`) to write prefixed CSVs using its saved VLM states and SAM heads. Earlier ViT-B/16 experiments retain their original run directories. New standalone patch-only runs use the `clip_patches_` prefix.

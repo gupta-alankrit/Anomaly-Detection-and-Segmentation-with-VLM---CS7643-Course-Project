@@ -1,4 +1,4 @@
-"""Comparison of query and reference patches with frozen CLIP ViT-L/14 features (37 x 37 patches at 518 px).
+"""Comparison of query and reference patches with cached CLIP or DINOv2 ViT-L/14 features (37 x 37 patches at 518 px).
 
 The features are cached by cache_clip_features.py. For every query patch we find the most similar
 reference patch (cosine similarity), per layer. This gives
@@ -9,7 +9,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from config import CLIP_CACHE
+from config import feature_cache
 
 GRID = 37
 
@@ -22,13 +22,13 @@ def fetch(bank, rows, device="cuda"):
 
 
 class PatchComparison:
-    def __init__(self, dataset, layers, multiscale=False):
-        folder = CLIP_CACHE[dataset]
-        assert (folder / "complete.json").exists(), f"Run cache_clip_features.py --dataset {dataset} first."
+    def __init__(self, dataset, layers, multiscale=False, embedding="clip"):
+        folder = feature_cache(dataset, embedding)
+        assert (folder / "complete.json").exists(), f"Run cache_clip_features.py --dataset {dataset} --embedding {embedding} first."
         self.layers = [np.load(folder / f"layer_{l:02d}.npy", mmap_mode="r") for l in layers]
         self.extra_layers = []
         for size in (252, 140) if multiscale else ():
-            extra = folder.with_name(f"{dataset}_clip_vit_l14_{size}")
+            extra = feature_cache(dataset, embedding, size)
             if not (extra / "complete.json").exists() or (folder / "manifest.csv").read_bytes() != (extra / "manifest.csv").read_bytes():
                 raise ValueError(f"Missing or incompatible {size}px cache for {dataset}")
             self.extra_layers.append([np.load(extra / f"layer_{l:02d}.npy", mmap_mode="r") for l in layers])

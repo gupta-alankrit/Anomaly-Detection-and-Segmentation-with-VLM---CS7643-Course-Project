@@ -27,7 +27,7 @@ from metrics import MEASURES, evaluate_group
 from train_mask import build_head
 
 MAP_ALONE = "anomaly map alone"
-PATCH_ONLY = "CLIP patches alone"
+PATCH_ONLY = {"clip": "CLIP patches alone", "dino": "DINO patches alone"}
 # Twice the median patch distance on the log-scaled map, fixed across datasets.
 PATCH_CUT = float(np.log(2.0))
 TITLES = dict(p_aupr="P-AUPR", p_aupr_end_to_end="end to end", p_auroc="P-AUROC", dice="Dice",
@@ -46,7 +46,7 @@ def score_version(data, groups, version, seed, scorer, cut):
 def spread(results, version, category=None):
     """[runs, measures] in %: one row per seed (per reference for the anomaly map alone)."""
     rows = [r for r in results if r["arm"] == version and category in (None, r["category"])]
-    key = "trial" if version in (MAP_ALONE, PATCH_ONLY) else "seed"
+    key = "trial" if version == MAP_ALONE or version in PATCH_ONLY.values() else "seed"
     return 100 * np.array([[np.nanmean([r[m] for r in rows if r[key] == k]) for m in MEASURES]
                            for k in sorted({r[key] for r in rows})])
 
@@ -66,25 +66,30 @@ def main():
     settings = json.loads((run / "config.json").read_text())
     mask_head = settings.get("mask_head", "sam")
     sam = None
-    if mask_head == "sam" and not map_only:
+    if mask_head in ("sam", "dino") and not map_only:
         sam = SamModel.from_pretrained(cfg["sam_id"]).to("cuda").eval().requires_grad_(False)
     data = MaskInputs(run, sam, args.layers)
     groups = data.test_groups()
 
     results = score_version(data, groups, MAP_ALONE, -1, data.raw, None)
     if mask_head != "clip":  # historical ViT-B/16 runs have their own feature pipeline
-        results += score_version(data, groups, PATCH_ONLY, -1, data.patch_scores, PATCH_CUT)
+        results += score_version(data, groups, PATCH_ONLY[settings.get("embedding", "clip")], -1, data.patch_scores, PATCH_CUT)
     files = [] if map_only or mask_head == "clip_patches" else sorted((args.heads or run).glob("mask_head_*.pt"))
     if args.baseline_heads_only and mask_head == "sam" and not map_only:
         files = [(args.heads or run) / f"mask_head_seg_map_residual_seed{seed}.pt" for seed in range(3)]
     for file in files:
         state = torch.load(file, map_location="cuda", weights_only=False)
+        if state.get("settings", {}).get("embedding") != settings.get("embedding"):
+            parser.error(f"{file} was trained with different image embeddings")
         head = build_head(sam, state["arm"], state.get("settings", cfg)).to("cuda")
         head.load_state_dict(state["head"])
         results += score_version(data, groups, state["arm"], state["seed"], lambda index: data.predict(head, index), 0.0)
         print(f"scored {file.name} (step {state['step']})", flush=True)
 
     prefix = f"{args.out}_" if args.out else ("layers_" + "_".join(map(str, args.layers)) + "_" if map_only else "")
+    if "embedding" in settings:
+        for row in results:
+            row.update(embedding=settings["embedding"], mask_head=mask_head)
     write_csv(run / f"{prefix}results.csv", results)
     versions = list(dict.fromkeys(r["arm"] for r in results))
     print(f"\n{data.test}, trained on {data.train} (%). Mean ± SD over seeds (over references for the map alone).")
@@ -102,6 +107,9 @@ def main():
     known = config.ADAPTCLIP.get((data.train, data.test))
     if known:
         print(f"AdaptCLIP, one reference: I-AUROC {known[0]} · P-AUPR {known[1]} · P-AUROC {known[2]}")
+    if "embedding" in settings:
+        for row in summary + by_category:
+            row.update(embedding=settings["embedding"], mask_head=mask_head)
     write_csv(run / f"{prefix}summary.csv", summary)
     write_csv(run / f"{prefix}by_category.csv", by_category)
     print("Written to", run)

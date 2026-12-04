@@ -53,7 +53,9 @@ def main():
     parser.add_argument("--test-references", type=int, default=config.VLM["test_references"])
     parser.add_argument("--checkpoint", type=Path, default=None, help="trained LoRA folder (with state.pt) to reuse")
     parser.add_argument("--shots", type=int, choices=(0, 1, 2, 4), default=1)
-    parser.add_argument("--mask-head", choices=("sam", "clip", "clip-patches"), default="sam")
+    parser.add_argument("--embedding", choices=("clip", "dino"),
+                        help="use this encoder for all segmentation features (default: original SAM image + CLIP reference inputs)")
+    parser.add_argument("--mask-head", choices=("sam", "dino", "clip", "clip-patches"), default="sam")
     parser.add_argument("--no-seg", action="store_true", help="disable Qwen conditioning in the mask head")
     parser.add_argument("--multiscale", action="store_true")
     args = parser.parse_args()
@@ -63,8 +65,10 @@ def main():
     settings = dict(cfg, train=args.train, test=test, use_reference=not args.no_reference, use_type=not args.no_type)
     if args.shots != 1 or args.mask_head != "sam" or args.multiscale:
         # Older runs recorded "clip" for the learned ViT-B/16 head.
-        head = {"sam": "sam", "clip": "clip_query", "clip-patches": "clip_patches"}[args.mask_head]
+        head = {"sam": "sam", "dino": "dino", "clip": "clip_query", "clip-patches": "clip_patches"}[args.mask_head]
         settings.update(shots=args.shots, mask_head=head, multiscale=args.multiscale)
+    if args.embedding:
+        settings["embedding"] = args.embedding
     if args.no_seg:
         settings["mask_use_seg"] = False
     if args.train_categories or args.test_categories:
@@ -78,7 +82,7 @@ def main():
         assert json.loads((run / "config.json").read_text()) == settings, "Settings differ from the existing run."
     (run / "config.json").write_text(json.dumps(settings, indent=2))
 
-    records = {k: load_records(k) for k in ("visa", "mvtec")}
+    records = {k: load_records(k, settings.get("embedding", "clip")) for k in ("visa", "mvtec")}
     types = {k: defect_types(k, records[k]) for k in records}
     pools = {k: category_pools(records[k]) for k in records}
     keep = lambda pool, chosen: {c: pool[c] for c in (chosen or pool)}
